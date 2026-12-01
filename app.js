@@ -311,10 +311,11 @@
   }
 
   // End-of-day balance for every day, per account, then added together.
-  function balanceSeries(from, to) {
+  function balanceSeries(from, to, onlyAcct) {
     const days = []; for (let d = from; d <= to; d = addDays(d, 1)) days.push(d);
     const total = days.map(() => null);
     for (const acc of S.accounts) {
+      if (onlyAcct && acc.id !== onlyAcct) continue;
       const tx = S.txns.filter((t) => (t.accountId || S.accounts[0].id) === acc.id).sort(order);
       if (!tx.length) continue;
       const after = new Array(tx.length).fill(null);
@@ -943,6 +944,10 @@
     list.sort((a, b) => -order(a, b));
     const groups = new Map(); for (const t of list) { if (!groups.has(t.date)) groups.set(t.date, []); groups.get(t.date).push(t); }
     const tot = list.reduce((s, t) => s + (t.dir === 'out' ? -t.amount : t.amount), 0);
+    // Balance at the end of each listed day (for the chosen account, or all accounts together).
+    const eod = new Map();
+    const days = [...groups.keys()].sort();
+    if (days.length) for (const s of balanceSeries(days[0], days[days.length - 1], F.acct || null)) if (s.v != null) eod.set(s.d, s.v);
     v.innerHTML = `
       <input type="search" id="txQ" placeholder="Search name, note or amount" value="${esc(F.q)}" style="margin-bottom:8px">
       <div class="filters">
@@ -956,8 +961,10 @@
       ${list.length ? [...groups.entries()].map(([d, ts]) => {
         const out = ts.filter((t) => t.dir === 'out').reduce((s, t) => s + t.amount, 0);
         const inn = ts.filter((t) => t.dir === 'in').reduce((s, t) => s + t.amount, 0);
-        const net = inn - out;
-        return `<div class="day-h"><span>${niceDate(d)}</span><span class="num dtot">${inn ? `<span class="amt in">+${fmt(inn)}</span>` : ''}${out ? `<span class="amt out">−${fmt(out)}</span>` : ''}${inn && out ? `<span class="net">net ${net < 0 ? '−' : '+'}${fmt(Math.abs(net))}</span>` : ''}</span></div><div class="tx-group">${ts.map(txRow).join('')}</div>`;
+        const b = eod.get(d);
+        const lvl = b != null && alertLevel(b);
+        return `<div class="day-h"><div class="dh-top"><span>${niceDate(d)}</span><span class="dh-bal ${lvl || ''}">${b != null ? `Balance <b class="num">${fmt(b)}</b>` : ''}</span></div>
+          <div class="dh-tot num"><span class="amt in ${inn ? '' : 'zero'}">In +${fmt(inn)}</span><span class="amt out ${out ? '' : 'zero'}">Spent −${fmt(out)}</span></div></div><div class="tx-group">${ts.map(txRow).join('')}</div>`;
       }).join('') : `<div class="empty"><p>No transactions match.</p></div>`}`;
     let qt; $('#txQ').oninput = (e) => { clearTimeout(qt); qt = setTimeout(() => { F.q = e.target.value; renderTx(); const q = $('#txQ'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }, 250); };
     $('#fMonth').onchange = (e) => { F.month = e.target.value; F.from = F.to = ''; renderTx(); };
