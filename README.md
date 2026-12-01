@@ -1,0 +1,34 @@
+# Spending Tracker
+
+A private spending tracker for RHB screenshots and PDF statements. It runs entirely in Chrome on your phone. Your transactions, screenshots and statements are encrypted with your PIN and never leave the phone. This repository only holds the empty app.
+
+## Put it online with GitHub Pages (one time)
+
+1. On github.com, create a new repository, for example `spending-tracker`. Make it **Public** (free GitHub Pages needs a public repository; your data is never stored here).
+2. Tap **uploading an existing file** (or **Add file → Upload files**), select **all the files in this folder**, and tap **Commit changes**.
+3. Open the repository's **Settings → Pages**. Under **Build and deployment**, choose **Deploy from a branch**, pick **main** and **/ (root)**, then **Save**.
+4. After a minute or two the address appears at the top of that page, for example `https://YOUR-NAME.github.io/spending-tracker/`.
+
+## Install on your phone
+
+1. Open that address in Chrome on your phone (the personal side, not the work profile).
+2. Choose a PIN of at least 6 digits.
+3. Chrome menu (⋮) → **Add to home screen** / **Install app**.
+4. While you're still online, open **Settings → Screenshot reader → Download**, so screenshots can be read offline later.
+
+## Using it
+
+- **Upload** screenshots from the RHB app or website (phone or computer), or PDF statements. Website screenshots show your balance, so they keep the balance bar exact, and the tracker checks every balance follows on from the one before it.
+- Pick a batch of screenshots in any order. They're sorted by file name (screenshot time), and a screenshot that starts mid-day takes its date from the one before.
+- **Other banks:** add an account for each bank (Settings → Accounts) and pick it when uploading, so balances never mix. Screenshots with dates like "30 Nov 2026", "30 Disember 2026" or 30/11/2026 and amounts in RM or MYR (with a minus sign, red/green colour, or DR/CR) are understood. PDF statements are RHB only for now.
+- **Pay cycle view:** Home can show a calendar month or salary to salary. Salary is spotted from PAYROLL/SALARY/GAJI, or tick "This is my salary" on any transaction.
+- **Balance alerts:** set a Warning limit (amber) and Critical limit (red) in Settings. The top bar and Home warn you whenever your balance drops below them.
+- Check what was read, fix anything wrong, and untick repeats (they are unticked for you), then **Save**.
+- **Back up** weekly from Settings. The backup zip is encrypted with your PIN. Keep it somewhere safe, such as Google Drive.
+- If you forget your PIN, the data can't be recovered. Restore from a backup instead.
+
+Created by ShelGeek.
+
+## Updating
+
+Upload the new files over the old ones in the repository. The app picks up the update the next time it's opened with internet.

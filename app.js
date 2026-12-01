@@ -1,0 +1,1314 @@
+/* Spending Tracker — everything runs on this phone. Data is encrypted with a key made from your PIN. */
+(() => {
+  'use strict';
+  const P = window.Parsers;
+  const $ = (s, el = document) => el.querySelector(s);
+  const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const fmt = (n) => 'MYR ' + (n || 0).toLocaleString('en-MY', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmt0 = (n) => 'MYR ' + Math.round(n || 0).toLocaleString('en-MY');
+  const pad = (n) => String(n).padStart(2, '0');
+  const todayISO = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+  const niceDate = (iso, withYear = true) => { const [y, m, d] = iso.split('-').map(Number); const dt = new Date(y, m - 1, d);
+    return dt.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', ...(withYear ? { year: 'numeric' } : {}) }); };
+  const uid = () => crypto.getRandomValues(new Uint32Array(2)).join('-') + '-' + Date.now().toString(36);
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const TESS = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+  const ITER = 310000;
+
+  /* ================= IndexedDB ================= */
+  const DB = {
+    db: null,
+    open() {
+      if (this.db) return Promise.resolve(this.db);
+      return new Promise((res, rej) => {
+        const r = indexedDB.open('spending-tracker', 1);
+        r.onupgradeneeded = () => { const d = r.result; ['meta', 'state', 'files'].forEach((n) => d.createObjectStore(n)); };
+        r.onsuccess = () => { this.db = r.result; res(this.db); };
+        r.onerror = () => rej(r.error);
+      });
+    },
+    async tx(store, mode, fn) {
+      const d = await this.open();
+      return new Promise((res, rej) => {
+        const t = d.transaction(store, mode); const s = t.objectStore(store); let out;
+        Promise.resolve(fn(s)).then((v) => { out = v; });
+        t.oncomplete = () => res(out); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+      });
+    },
+    get(store, key) { return this.tx(store, 'readonly', (s) => new Promise((r) => { const q = s.get(key); q.onsuccess = () => r(q.result); })); },
+    put(store, key, val) { return this.tx(store, 'readwrite', (s) => { s.put(val, key); }); },
+    del(store, key) { return this.tx(store, 'readwrite', (s) => { s.delete(key); }); },
+    keys(store) { return this.tx(store, 'readonly', (s) => new Promise((r) => { const q = s.getAllKeys(); q.onsuccess = () => r(q.result); })); },
+    clear(store) { return this.tx(store, 'readwrite', (s) => { s.clear(); }); },
+  };
+
+  /* ================= Crypto ================= */
+  const enc = new TextEncoder(); const dec = new TextDecoder();
+  async function deriveKey(pin, salt, iter = ITER) {
+    const base = await crypto.subtle.importKey('raw', enc.encode(pin), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, base,
+      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  async function encrypt(key, data) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, data);
+    return { iv, data: ct };
+  }
+  const decrypt = (key, rec) => crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, key, rec.data);
+  const encryptJSON = (key, obj) => encrypt(key, enc.encode(JSON.stringify(obj)));
+  const decryptJSON = async (key, rec) => JSON.parse(dec.decode(await decrypt(key, rec)));
+  const pack = (rec) => { const out = new Uint8Array(12 + rec.data.byteLength); out.set(rec.iv, 0); out.set(new Uint8Array(rec.data), 12); return out; };
+  const unpack = (u8) => ({ iv: u8.slice(0, 12), data: u8.slice(12).buffer });
+  const b64 = (u8) => btoa(String.fromCharCode(...u8));
+  const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+  /* ================= Colour themes ================= */
+  const Theme = (() => {
+    const THEMES = {
+      navy: { name: 'Navy', a: '#1b3a6b', a2: '#2a5299', da: '#1e3a66', da2: '#6b9cf0' },
+      ocean: { name: 'Ocean', a: '#075985', a2: '#0284c7', da: '#0c4a6e', da2: '#38bdf8' },
+      teal: { name: 'Teal', a: '#0f5f55', a2: '#0d9488', da: '#134e48', da2: '#2dd4bf' },
+      forest: { name: 'Forest', a: '#1f5130', a2: '#2f7d47', da: '#1d4a2c', da2: '#5fd18a' },
+      plum: { name: 'Plum', a: '#4c1d95', a2: '#7c3aed', da: '#3b1677', da2: '#a78bfa' },
+      rose: { name: 'Rose', a: '#9f1239', a2: '#e11d48', da: '#7f1d3a', da2: '#fb7193' },
+      sunset: { name: 'Sunset', a: '#9a3412', a2: '#ea580c', da: '#7c2d12', da2: '#fb923c' },
+      graphite: { name: 'Graphite', a: '#27303f', a2: '#4b5563', da: '#262b36', da2: '#9ca3af' },
+    };
+    const mq = matchMedia('(prefers-color-scheme: dark)');
+    const get = () => { try { return { theme: localStorage.getItem('theme') || 'navy', mode: localStorage.getItem('mode') || 'auto' }; } catch { return { theme: 'navy', mode: 'auto' }; } };
+    function apply() {
+      const { theme, mode } = get(); const t = THEMES[theme] || THEMES.navy;
+      const dark = mode === 'dark' || (mode === 'auto' && mq.matches);
+      const r = document.documentElement;
+      r.dataset.mode = dark ? 'dark' : 'light';
+      r.style.setProperty('--navy', dark ? t.da : t.a);
+      r.style.setProperty('--navy-2', dark ? t.da2 : t.a2);
+      const m = document.querySelector('meta[name=theme-color]'); if (m) m.content = dark ? t.da : t.a;
+    }
+    function set(patch) { try { if (patch.theme) localStorage.setItem('theme', patch.theme); if (patch.mode) localStorage.setItem('mode', patch.mode); } catch { /* ignore */ } apply(); }
+    mq.addEventListener && mq.addEventListener('change', apply);
+    apply();
+    return { THEMES, get, set, apply };
+  })();
+
+  /* ================= State ================= */
+  let KEY = null;      // AES key, only in memory while unlocked
+  let S = null;        // decrypted state
+  let META = null;
+  const ui = { tab: 'home', anchor: null, txFilter: { month: '', from: '', to: '', cat: '', dir: '', acct: '', q: '' }, shotsPath: [], review: null };
+
+  function freshState() {
+    return {
+      version: 1,
+      settings: { warnLimit: 0, critLimit: 0, periodMode: 'month', payDay: 0, autoLockMin: 2, backupDays: 7, lastBackup: 0, lastAccount: 'main', createdAt: Date.now() },
+      accounts: [{ id: 'main', name: 'RHB', start: null }],
+      categories: P.DEFAULT_CATEGORIES.map((c) => ({ ...c, counts: c.id !== 'income' })),
+      rules: {},
+      txns: [],
+      files: [],
+    };
+  }
+  async function saveState() { await DB.put('state', 'main', await encryptJSON(KEY, S)); }
+  const catById = (id) => S.categories.find((c) => c.id === id) || { id: 'other', name: 'Other', color: '#9aa3ad', counts: true };
+
+  /* ================= Lock screen ================= */
+  let pinBuf = '';
+  let lockMode = 'unlock'; // 'unlock' | 'create' | 'confirm' | 'change-new' | 'change-confirm' | 'restore'
+  let firstPin = '';
+  let lockResolver = null;
+
+  function buildKeypad() {
+    const kp = $('#keypad');
+    kp.innerHTML = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'del', '0', 'ok']
+      .map((k) => `<button data-k="${k}" class="${k.length > 1 ? 'txt' : ''}" aria-label="${k === 'del' ? 'Delete' : k === 'ok' ? 'Enter' : k}">${k === 'del' ? '⌫' : k === 'ok' ? 'Enter' : k}</button>`).join('');
+    kp.addEventListener('click', (e) => {
+      const b = e.target.closest('button'); if (!b || b.disabled) return;
+      const k = b.dataset.k;
+      if (k === 'del') pinBuf = pinBuf.slice(0, -1);
+      else if (k === 'ok') return submitPin();
+      else if (pinBuf.length < 12) pinBuf += k;
+      renderDots();
+      if (lockMode === 'unlock' && META && pinBuf.length === META.pinLen) submitPin();
+    });
+    document.addEventListener('keydown', (e) => {
+      if ($('#lock').classList.contains('hidden')) return;
+      if (/^\d$/.test(e.key) && pinBuf.length < 12) { pinBuf += e.key; renderDots(); if (lockMode === 'unlock' && META && pinBuf.length === META.pinLen) submitPin(); }
+      else if (e.key === 'Backspace') { pinBuf = pinBuf.slice(0, -1); renderDots(); }
+      else if (e.key === 'Enter') submitPin();
+    });
+  }
+  function renderDots() {
+    const n = Math.max(6, pinBuf.length);
+    $('#dots').innerHTML = Array.from({ length: n }, (_, i) => `<span class="${i < pinBuf.length ? 'on' : ''}"></span>`).join('');
+    $('#keypad [data-k=ok]').disabled = pinBuf.length < 6;
+  }
+  function lockMsg(t) { $('#lockMsg').textContent = t || ''; }
+  function shakeDots() { const d = $('#dots'); d.classList.remove('shake'); void d.offsetWidth; d.classList.add('shake'); if (navigator.vibrate) navigator.vibrate(120); }
+  function showLock(mode, title, sub) {
+    lockMode = mode; pinBuf = ''; renderDots(); lockMsg('');
+    $('#lockTitle').textContent = title; $('#lockSub').textContent = sub;
+    $('#restoreLink').classList.toggle('hidden', mode !== 'create');
+    $('#lock').classList.remove('hidden');
+  }
+
+  function throttleState() { try { return JSON.parse(localStorage.getItem('pinThrottle') || '{"n":0,"until":0}'); } catch { return { n: 0, until: 0 }; } }
+  function setThrottle(t) { try { localStorage.setItem('pinThrottle', JSON.stringify(t)); } catch { /* ignore */ } }
+
+  async function submitPin() {
+    const pin = pinBuf;
+    if (pin.length < 6) return;
+    if (lockMode === 'create' || lockMode === 'change-new') {
+      firstPin = pin; pinBuf = ''; renderDots();
+      lockMode = lockMode === 'create' ? 'confirm' : 'change-confirm';
+      $('#lockSub').textContent = 'Type the same PIN again to confirm';
+      return;
+    }
+    if (lockMode === 'confirm' || lockMode === 'change-confirm') {
+      if (pin !== firstPin) {
+        shakeDots(); lockMsg("Those didn't match. Let's start again.");
+        lockMode = lockMode === 'confirm' ? 'create' : 'change-new'; pinBuf = ''; firstPin = ''; renderDots();
+        $('#lockSub').textContent = 'Choose a PIN of at least 6 digits';
+        return;
+      }
+      if (lockMode === 'confirm') return createVault(pin);
+      const r = lockResolver; lockResolver = null; $('#lock').classList.add('hidden'); r && r(pin); return;
+    }
+    if (lockMode === 'restore') { const r = lockResolver; lockResolver = null; r && r(pin); return; }
+    // unlock
+    const t = throttleState();
+    if (Date.now() < t.until) { lockMsg(`Too many tries. Wait ${Math.ceil((t.until - Date.now()) / 1000)} s.`); pinBuf = ''; renderDots(); return; }
+    lockMsg('Unlocking…');
+    try {
+      const key = await deriveKey(pin, META.salt, META.iter);
+      await decrypt(key, META.verifier);
+      setThrottle({ n: 0, until: 0 });
+      KEY = key;
+      S = await decryptJSON(KEY, await DB.get('state', 'main'));
+      migrate();
+      onUnlocked();
+    } catch (e) {
+      const n = t.n + 1;
+      setThrottle({ n, until: n >= 5 ? Date.now() + Math.min(300, 30 * 2 ** (n - 5)) * 1000 : 0 });
+      shakeDots(); pinBuf = ''; renderDots();
+      lockMsg(n >= 5 ? 'Wrong PIN. Please wait a moment before trying again.' : 'Wrong PIN, try again.');
+    }
+  }
+
+  async function createVault(pin) {
+    lockMsg('Setting up…');
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    KEY = await deriveKey(pin, salt);
+    META = { salt, iter: ITER, pinLen: pin.length, verifier: await encrypt(KEY, enc.encode('ok')), created: Date.now() };
+    await DB.put('meta', 'main', META);
+    S = freshState();
+    await saveState();
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    onUnlocked();
+    toast('All set. Your data is encrypted with your PIN.', true);
+  }
+
+  function migrate() {
+    S.settings = { ...freshState().settings, ...S.settings };
+    if (!S.accounts || !S.accounts.length) {
+      S.accounts = [{ id: 'main', name: 'RHB', start: S.settings.startBalance || null }];
+      delete S.settings.startBalance;
+    }
+    for (const t of S.txns) if (!t.accountId) t.accountId = S.accounts[0].id;
+    for (const c of P.DEFAULT_CATEGORIES) {
+      const have = S.categories.find((x) => x.id === c.id);
+      if (!have) S.categories.splice(Math.max(0, S.categories.length - 1), 0, { ...c, counts: c.id !== 'income' });
+      else if (P.OLD_COLOURS[c.id] && have.color.toLowerCase() === P.OLD_COLOURS[c.id]) have.color = c.color; // brighter colours, unless you changed them
+    }
+  }
+
+  function lock() {
+    KEY = null; S = null; ui.review = null;
+    $$('.view').forEach((v) => { v.innerHTML = ''; });
+    closeSheet();
+    $('#app').classList.add('hidden');
+    showLock('unlock', 'Spending Tracker', 'Enter your PIN');
+  }
+
+  /* Auto-lock after inactivity, or when the app has been in the background too long. */
+  let lastActive = Date.now(); let hiddenAt = 0;
+  ['pointerdown', 'keydown', 'scroll'].forEach((ev) => addEventListener(ev, () => { lastActive = Date.now(); }, { passive: true }));
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) hiddenAt = Date.now();
+    else if (KEY && hiddenAt && Date.now() - hiddenAt > S.settings.autoLockMin * 60000) lock();
+  });
+  setInterval(() => { if (KEY && !busy && Date.now() - lastActive > S.settings.autoLockMin * 60000) lock(); }, 10000);
+  let busy = false; // don't lock in the middle of reading files
+
+  /* ================= App shell ================= */
+  function onUnlocked() {
+    $('#lock').classList.add('hidden');
+    $('#app').classList.remove('hidden');
+    lastActive = Date.now();
+    ui.anchor = null;
+    render();
+    setTimeout(warmUpOcr, 2500);
+  }
+
+  $$('.tabbar button').forEach((b) => b.addEventListener('click', () => go(b.dataset.tab)));
+  function go(tab) {
+    ui.tab = tab;
+    $$('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + tab));
+    render();
+    scrollTo({ top: 0 });
+  }
+  function render() {
+    renderBalance();
+    if (ui.tab === 'home') renderHome();
+    if (ui.tab === 'upload') renderUpload();
+    if (ui.tab === 'tx') renderTx();
+    if (ui.tab === 'shots') renderShots();
+  }
+  $('#lockBtn').addEventListener('click', lock);
+  $('#gearBtn').addEventListener('click', openSettings);
+
+  /* ================= Accounts & balance ================= */
+  const order = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : (a.seq || 0) - (b.seq || 0));
+  const order2 = order;
+  const effect = (t) => (t.dir === 'in' ? t.amount : -t.amount);
+  const acctOf = (id) => S.accounts.find((a) => a.id === id) || S.accounts[0];
+  function addDays(iso, n) { const [y, m, d] = iso.split('-').map(Number); const dt = new Date(y, m - 1, d + n); return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`; }
+  const dayGap = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
+  const shortDate = (iso) => { const [y, m, d] = iso.split('-').map(Number); return `${d} ${MONTHS[m - 1].slice(0, 3)}`; };
+
+  function accountBalance(acc) {
+    const tx = S.txns.filter((t) => (t.accountId || S.accounts[0].id) === acc.id).sort(order);
+    const anchored = tx.filter((t) => t.balance != null);
+    const sb = acc.start;
+    let base, baseDate, source;
+    const a = anchored[anchored.length - 1];
+    if (a && (!sb || a.date >= sb.date)) { base = a.balance; baseDate = a.date; source = 'bank'; }
+    else if (sb) { base = sb.amount; baseDate = sb.date; source = 'start'; }
+    else return null;
+    const after = tx.filter((t) => t.date > baseDate);
+    // A long gap with no entries after the known balance would make adding newer spending guesswork.
+    if (after.length && dayGap(baseDate, after[0].date) > 7) {
+      return { acc, value: P.round2(base), asOf: baseDate, estimated: false, source, stale: true };
+    }
+    const value = after.reduce((s, t) => s + effect(t), base);
+    const asOf = after.length ? after[after.length - 1].date : baseDate;
+    return { acc, value: P.round2(value), asOf, estimated: after.length > 0 || source === 'start', source };
+  }
+  function computeBalance() {
+    const parts = S.accounts.map(accountBalance).filter(Boolean);
+    if (!parts.length) return null;
+    if (parts.length === 1 && S.accounts.length === 1) return parts[0];
+    return { value: P.round2(parts.reduce((s, p) => s + p.value, 0)), asOf: parts.map((p) => p.asOf).sort()[0], parts,
+      estimated: parts.some((p) => p.estimated), stale: parts.some((p) => p.stale), multi: true };
+  }
+  function alertLevel(v) {
+    const { warnLimit: w, critLimit: c } = S.settings;
+    if (c && v < c) return 'crit';
+    if (w && v < w) return 'warn';
+    return null;
+  }
+
+  // End-of-day balance for every day, per account, then added together.
+  function balanceSeries(from, to) {
+    const days = []; for (let d = from; d <= to; d = addDays(d, 1)) days.push(d);
+    const total = days.map(() => null);
+    for (const acc of S.accounts) {
+      const tx = S.txns.filter((t) => (t.accountId || S.accounts[0].id) === acc.id).sort(order);
+      if (!tx.length) continue;
+      const after = new Array(tx.length).fill(null);
+      let k = tx.findIndex((t) => t.balance != null);
+      if (k >= 0) {
+        after[k] = tx[k].balance;
+        for (let i = k + 1; i < tx.length; i++) after[i] = tx[i].balance != null ? tx[i].balance : after[i - 1] + effect(tx[i]);
+        for (let i = k - 1; i >= 0; i--) after[i] = tx[i].balance != null ? tx[i].balance : after[i + 1] - effect(tx[i + 1]);
+      } else if (acc.start) {
+        let j = -1; tx.forEach((t, i) => { if (t.date <= acc.start.date) j = i; });
+        if (j >= 0) { after[j] = acc.start.amount; for (let i = j - 1; i >= 0; i--) after[i] = after[i + 1] - effect(tx[i + 1]); }
+        let run = acc.start.amount;
+        for (let i = j + 1; i < tx.length; i++) { run += effect(tx[i]); after[i] = run; }
+      } else continue;
+      const eod = new Map(); tx.forEach((t, i) => eod.set(t.date, after[i]));
+      let cur = null; let started = false;
+      // carry the balance from before the window
+      for (let i = tx.length - 1; i >= 0; i--) if (tx[i].date < from) { cur = after[i]; started = true; break; }
+      days.forEach((d, i) => {
+        if (eod.has(d)) { cur = eod.get(d); started = true; }
+        if (started && cur != null && d <= todayISO()) total[i] = (total[i] || 0) + cur;
+      });
+    }
+    return days.map((d, i) => ({ d, v: total[i] == null ? null : P.round2(total[i]) }));
+  }
+
+  let shownBal = null;
+  function renderBalance() {
+    const b = computeBalance();
+    const el = $('#balVal'); const badge = $('#balBadge');
+    if (!b) {
+      el.textContent = '—'; badge.className = 'bal-badge hidden';
+      $('#balSub').textContent = S.txns.length ? 'Set a starting balance in Settings' : 'Upload a screenshot or statement to begin'; return;
+    }
+    animateNumber(el, shownBal ?? b.value, b.value, fmt); shownBal = b.value;
+    const lvl = alertLevel(b.value);
+    badge.className = 'bal-badge ' + (lvl || 'hidden');
+    badge.textContent = lvl === 'crit' ? 'Below critical limit' : lvl === 'warn' ? 'Below warning limit' : '';
+    $('#balSub').textContent = b.multi
+      ? `Total of ${b.parts.length} accounts · tap for details`
+      : b.stale ? `As of ${niceDate(b.asOf)}. Add a website screenshot or a starting balance to bring it up to date.`
+        : `As of ${niceDate(b.asOf)}` + (b.estimated ? ' · worked out from your entries' : b.source === 'start' ? ' · your starting balance' : ' · from your bank');
+  }
+  $('#balTap').addEventListener('click', () => {
+    if (!S) return;
+    const parts = S.accounts.map((a) => accountBalance(a) || { acc: a });
+    openSheet(`<h3>Balances</h3><div class="set">${parts.map((p) => `<div class="set-row"><div class="grow"><b>${esc(p.acc.name)}</b><div class="tiny">${p.value == null ? 'No balance yet. Add a website screenshot or a starting balance.' : `As of ${niceDate(p.asOf)}${p.stale ? ' · out of date' : p.estimated ? ' · worked out' : ' · from the bank'}`}</div></div><div class="num">${p.value == null ? '—' : fmt(p.value)}</div></div>`).join('')}</div>
+      ${S.settings.warnLimit || S.settings.critLimit ? `<p class="tiny" style="margin-top:12px">Alerts: warning below ${fmt(S.settings.warnLimit || 0)}, critical below ${fmt(S.settings.critLimit || 0)}.</p>` : ''}`);
+  });
+  function animateNumber(el, from, to, f) {
+    if (reduceMotion || from === to) { el.textContent = f(to); return; }
+    const t0 = performance.now(), dur = 700;
+    const step = (t) => { const k = Math.min(1, (t - t0) / dur); const e = 1 - Math.pow(1 - k, 3); el.textContent = f(from + (to - from) * e); if (k < 1) requestAnimationFrame(step); };
+    requestAnimationFrame(step);
+  }
+
+  /* ================= Periods: calendar month or pay cycle ================= */
+  const counts = (t) => t.dir === 'out' && catById(t.category).counts !== false;
+  const isSalary = (t) => (t.salary === true) || (t.salary !== false && t.dir === 'in' && /PAYROLL|SALARY|GAJI/i.test(`${t.desc} ${t.detail}`));
+  function salaryDates() { return [...new Set(S.txns.filter(isSalary).map((t) => t.date))].sort(); }
+  function payDay() {
+    if (S.settings.payDay) return S.settings.payDay;
+    const sd = salaryDates(); return sd.length ? +sd[sd.length - 1].slice(8) : 25;
+  }
+  function clampDay(y, m, d) { const dim = new Date(y, m, 0).getDate(); return `${y}-${pad(m)}-${pad(Math.min(d, dim))}`; }
+  function fixedStart(date) {
+    let [y, m] = date.split('-').map(Number);
+    let s = clampDay(y, m, payDay());
+    if (s > date) { m--; if (m < 1) { m = 12; y--; } s = clampDay(y, m, payDay()); }
+    return s;
+  }
+  function nextMonthSameDay(iso) { let [y, m, d] = iso.split('-').map(Number); m++; if (m > 12) { m = 1; y++; } return clampDay(y, m, d); }
+  function periodFor(date) {
+    if (S.settings.periodMode !== 'cycle') {
+      const [y, m] = date.split('-').map(Number); const dim = new Date(y, m, 0).getDate();
+      return { start: `${y}-${pad(m)}-01`, end: `${y}-${pad(m)}-${pad(dim)}`, label: `${MONTHS[m - 1]} ${y}`, short: MONTHS[m - 1].slice(0, 3) };
+    }
+    const sd = salaryDates();
+    const prev = [...sd].reverse().find((d) => d <= date);
+    const next = sd.find((d) => d > date);
+    let start = prev || fixedStart(date);
+    let end = next ? addDays(next, -1) : addDays(nextMonthSameDay(start), -1);
+    let projected = !next;
+    if (end < date) { start = fixedStart(date); end = addDays(nextMonthSameDay(start), -1); projected = true; }
+    if (dayGap(start, end) > 40) end = addDays(nextMonthSameDay(start), -1);
+    return { start, end, projected, label: `${shortDate(start)} – ${shortDate(end)} ${end.slice(0, 4)}`, short: shortDate(start), cycle: true };
+  }
+  const prevPeriod = (p) => periodFor(addDays(p.start, -1));
+  const nextPeriod = (p) => periodFor(addDays(p.end, 1));
+  const inPeriod = (p) => S.txns.filter((t) => t.date >= p.start && t.date <= p.end);
+  function defaultAnchor() {
+    const today = todayISO();
+    if (!S.txns.length) return today;
+    const p = periodFor(today);
+    if (inPeriod(p).length) return today;
+    return S.txns.reduce((m, t) => (t.date > m ? t.date : m), '');
+  }
+
+  /* ================= Home ================= */
+  function renderHome() {
+    const v = $('#view-home');
+    if (!ui.anchor) ui.anchor = defaultAnchor();
+    const p = periodFor(ui.anchor);
+    const list = inPeriod(p);
+    const spent = list.filter(counts).reduce((s, t) => s + t.amount, 0);
+    const inn = list.filter((t) => t.dir === 'in').reduce((s, t) => s + t.amount, 0);
+    const cycle = S.settings.periodMode === 'cycle';
+    const bal = computeBalance();
+    const { warnLimit: wl, critLimit: cl } = S.settings;
+    let banners = '';
+    const lvl = bal && alertLevel(bal.value);
+    if (lvl === 'crit') banners += `<div class="banner over">🔴 <div><b>Balance below your critical limit</b><br>${fmt(bal.value)} is ${fmt(cl - bal.value)} under ${fmt0(cl)}.</div></div>`;
+    else if (lvl === 'warn') banners += `<div class="banner warn">🟠 <div><b>Balance below your warning limit</b><br>${fmt(bal.value)} is ${fmt(wl - bal.value)} under ${fmt0(wl)}.</div></div>`;
+    if (cycle && !salaryDates().length) banners += `<div class="banner info">💡 <div>No salary found yet, so cycles start on day ${payDay()} of each month. Change it in Settings, or mark a transaction as salary.</div></div>`;
+    const days = S.settings.backupDays;
+    if (S.txns.length && Date.now() - (S.settings.lastBackup || 0) > days * 86400000) {
+      banners += `<div class="banner info">💾 <div>${S.settings.lastBackup ? `Last backup was ${Math.floor((Date.now() - S.settings.lastBackup) / 86400000)} days ago.` : "You haven't backed up yet."}</div><button id="bkNow">Back up</button></div>`;
+    }
+
+    // categories
+    const byCat = new Map();
+    for (const t of list.filter(counts)) byCat.set(t.category, (byCat.get(t.category) || 0) + t.amount);
+    const cats = [...byCat.entries()].sort((a, b) => b[1] - a[1]);
+    const top = cats.slice(0, 6); const rest = cats.slice(6).reduce((s, c) => s + c[1], 0);
+    const segs = top.map(([id, amt]) => ({ id, amt, name: catById(id).name, color: catById(id).color }));
+    if (rest > 0) segs.push({ id: '__rest', amt: rest, name: `${cats.length - 6} more`, color: 'var(--rest)' });
+
+    // daily in/out
+    const dayList = []; for (let d = p.start; d <= p.end; d = addDays(d, 1)) dayList.push(d);
+    const dOut = dayList.map((d) => list.filter((t) => counts(t) && t.date === d).reduce((s, t) => s + t.amount, 0));
+    const dIn = dayList.map((d) => list.filter((t) => t.dir === 'in' && t.date === d).reduce((s, t) => s + t.amount, 0));
+
+    // trend (6 periods)
+    const periods = [p]; while (periods.length < 6) periods.unshift(prevPeriod(periods[0]));
+    const tOut = periods.map((q) => inPeriod(q).filter(counts).reduce((s, t) => s + t.amount, 0));
+    const tIn = periods.map((q) => inPeriod(q).filter((t) => t.dir === 'in').reduce((s, t) => s + t.amount, 0));
+
+    const series = balanceSeries(p.start, p.end);
+    const hasSeries = series.some((s) => s.v != null);
+
+    v.innerHTML = `
+      <div class="seg" role="tablist"><button data-mode="month" class="${cycle ? '' : 'on'}">Month</button><button data-mode="cycle" class="${cycle ? 'on' : ''}">Pay cycle</button></div>
+      <div class="month-nav"><button id="mPrev" aria-label="Previous">‹</button><div style="text-align:center"><h1>${esc(p.label)}</h1>${cycle ? `<div class="tiny">${p.projected ? 'Salary to next expected pay day' : 'Salary to salary'}</div>` : ''}</div><button id="mNext" aria-label="Next">›</button></div>
+      ${banners}
+      <div class="card">
+        <div class="hero">
+          <div><div class="small muted">Spent</div><div class="big num" id="spentVal">${fmt(0)}</div></div>
+          <div style="text-align:right"><div class="small muted">Money in</div><div class="in num">${fmt(inn)}</div></div>
+        </div>
+        <div class="row between small" style="margin-top:10px"><span class="muted">Net for this ${cycle ? 'cycle' : 'month'}</span><span class="num amt ${inn - spent >= 0 ? 'in' : 'out'}">${inn - spent >= 0 ? '+' : '−'}${fmt(Math.abs(inn - spent))}</span></div>
+      </div>
+      <div class="card"><h2>Balance <span class="muted small">· end of each day</span></h2>
+        ${hasSeries ? balanceChart(series, wl, cl) : `<div class="small muted">Upload a website screenshot or statement, or set a starting balance, to see your balance over time.</div>`}
+        ${!wl && !cl ? `<button class="btn block" id="setLimits" style="margin-top:10px">Set warning and critical limits</button>` : ''}
+      </div>
+      ${list.length ? `
+      <div class="card"><h2>Where it went</h2>
+        ${segs.length ? `<div class="donut-wrap">${donut(segs, spent)}
+          <div class="legend">${segs.map((s) => `<div class="li" data-cat="${s.id}"><span class="sw" style="background:${s.color}"></span><span class="nm">${esc(s.name)}<span class="lbar"><i style="width:${spent ? (s.amt / segs[0].amt) * 100 : 0}%;background:${s.color}"></i></span></span><span class="num small">${Math.round(s.amt).toLocaleString('en-MY')}</span><span class="pc">${spent ? Math.round((s.amt / spent) * 100) : 0}%</span></div>`).join('')}</div>
+        </div>` : '<div class="small muted">No spending in this period.</div>'}
+      </div>
+      <div class="card"><h2>Day by day <span class="muted small">· tap a day</span></h2>
+        ${dailyChart(dayList, dIn, dOut)}
+        <div class="tip" id="dayTip">${(() => { const i = dOut.indexOf(Math.max(...dOut)); return dOut[i] ? `Biggest spending day: ${niceDate(dayList[i])} · ${fmt(dOut[i])}` : 'Tap a day to see its totals.'; })()}</div>
+      </div>` : `<div class="card empty"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/></svg><p>No transactions in this ${cycle ? 'cycle' : 'month'} yet.</p><button class="btn primary" id="goUpload">Upload screenshots</button></div>`}
+      <div class="card"><h2>Last 6 ${cycle ? 'pay cycles' : 'months'}</h2>
+        <div class="legend-row"><span><i style="background:var(--in)"></i>Money in</span><span><i style="background:var(--spend)"></i>Spent</span></div>
+        ${trendChart(periods, tIn, tOut, p)}
+      </div>`;
+    animateNumber($('#spentVal'), 0, spent, fmt);
+    $$('.seg button', v).forEach((b) => b.onclick = async () => { S.settings.periodMode = b.dataset.mode; await saveState(); renderHome(); });
+    $('#mPrev').onclick = () => { ui.anchor = prevPeriod(p).start; renderHome(); };
+    $('#mNext').onclick = () => { ui.anchor = nextPeriod(p).start; renderHome(); };
+    $('#setLimits') && ($('#setLimits').onclick = openSettings);
+    $('#goUpload') && ($('#goUpload').onclick = () => go('upload'));
+    $('#bkNow') && ($('#bkNow').onclick = backup);
+    $$('.legend .li, .donut .seg', v).forEach((el) => el.addEventListener('click', () => {
+      const id = el.dataset.cat; if (id === '__rest') return;
+      ui.txFilter = { from: p.start, to: p.end, label: p.label, month: '', cat: id, dir: '', q: '' }; go('tx');
+    }));
+    $$('#dailyBars .day', v).forEach((h) => h.addEventListener('click', () => {
+      const i = +h.dataset.i;
+      $$('#dailyBars .day').forEach((b, j) => b.classList.toggle('sel', j === i));
+      const n = list.filter((t) => t.date === dayList[i]).length;
+      $('#dayTip').innerHTML = `${niceDate(dayList[i])} · <span class="amt in">+${fmt(dIn[i])}</span> · <span class="amt out">−${fmt(dOut[i])}</span> · ${n} transaction${n === 1 ? '' : 's'}`;
+    }));
+    $$('.trend .col', v).forEach((c) => c.addEventListener('click', () => { ui.anchor = c.dataset.start; renderHome(); }));
+    const bc = $('#balChart');
+    if (bc) bc.addEventListener('click', (e) => {
+      const r = bc.getBoundingClientRect(); const x = (e.clientX - r.left) / r.width;
+      const pts = series.map((s, i) => ({ ...s, i })).filter((s) => s.v != null);
+      if (!pts.length) return;
+      const target = x * (series.length - 1);
+      const best = pts.reduce((a, b) => (Math.abs(b.i - target) < Math.abs(a.i - target) ? b : a));
+      const l = alertLevel(best.v);
+      $('#balTip').innerHTML = `${niceDate(best.d)} · <b class="num">${fmt(best.v)}</b>${l ? ` · <span class="lvl ${l}">${l === 'crit' ? 'below critical' : 'below warning'}</span>` : ''}`;
+      const m = $('#balMark'); m.setAttribute('cx', (best.i / Math.max(1, series.length - 1)) * 300 + 10); m.setAttribute('cy', bc.dataset['y' + best.i]); m.style.display = '';
+    });
+  }
+
+  function balanceChart(series, wl, cl) {
+    const W = 300, H = 120, X0 = 10, Y0 = 8;
+    const vals = series.filter((s) => s.v != null).map((s) => s.v);
+    let lo = Math.min(...vals, ...(cl ? [cl] : []), ...(wl ? [wl] : []));
+    let hi = Math.max(...vals, ...(wl ? [wl] : []), ...(cl ? [cl] : []));
+    if (hi === lo) { hi += 100; lo -= 100; }
+    const padv = (hi - lo) * 0.08; lo = Math.min(lo - padv, 0 > lo ? lo - padv : Math.max(0, lo - padv)); hi += padv;
+    const n = Math.max(1, series.length - 1);
+    const xp = (i) => X0 + (i / n) * W; const yp = (v) => Y0 + (1 - (v - lo) / (hi - lo)) * H;
+    let path = '', area = '', started = false, first = null, last = null;
+    const ys = {};
+    series.forEach((s, i) => {
+      if (s.v == null) { started = false; return; }
+      const x = xp(i).toFixed(1), y = yp(s.v).toFixed(1); ys['data-y' + i] = y;
+      path += (started ? 'L' : 'M') + x + ' ' + y; started = true;
+      if (first == null) first = i; last = i;
+    });
+    if (first != null) {
+      area = path.replace(/M/g, 'L').replace(/^L/, 'M') + `L${xp(last).toFixed(1)} ${Y0 + H}L${xp(first).toFixed(1)} ${Y0 + H}Z`;
+    }
+    const dots = series.map((s, i) => { const l = s.v != null && alertLevel(s.v); return l ? `<circle cx="${xp(i).toFixed(1)}" cy="${yp(s.v).toFixed(1)}" r="3.2" class="pt ${l}"/>` : ''; }).join('');
+    // Warning label sits above its line, critical below, so they don't collide when the limits are close.
+    const line = (v, cls, label) => v ? `<line x1="${X0}" x2="${X0 + W}" y1="${yp(v).toFixed(1)}" y2="${yp(v).toFixed(1)}" class="lim ${cls}"/><text x="${X0 + W}" y="${(cls === 'warn' ? yp(v) - 4 : Math.min(Y0 + H + 4, yp(v) + 11)).toFixed(1)}" text-anchor="end" class="limt ${cls}">${label} ${fmt0(v).replace('MYR ', 'RM')}</text>` : '';
+    const present = series.filter((s) => s.v != null);
+    const low = present.reduce((a, b) => (b.v < a.v ? b : a), present[0]);
+    const below = present.filter((s) => alertLevel(s.v)).length;
+    const yAttrs = Object.entries(ys).map(([k, val]) => `${k}="${val}"`).join(' ');
+    return `<svg id="balChart" ${yAttrs} viewBox="0 0 320 ${Y0 + H + 18}" class="balchart" role="img" aria-label="Balance at the end of each day">
+      <defs><linearGradient id="bg1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--navy-2)" stop-opacity=".28"/><stop offset="1" stop-color="var(--navy-2)" stop-opacity="0"/></linearGradient></defs>
+      <path d="${area}" fill="url(#bg1)" class="area"/>
+      ${line(wl, 'warn', 'Warning')}${line(cl, 'crit', 'Critical')}
+      <path d="${path}" fill="none" stroke="var(--navy-2)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" class="bline"/>
+      ${dots}
+      <circle id="balMark" r="5" fill="var(--surface)" stroke="var(--navy-2)" stroke-width="2.5" style="display:none"/>
+      <text x="${X0}" y="${Y0 + H + 15}" class="axt">${shortDate(series[0].d)}</text><text x="${X0 + W}" y="${Y0 + H + 15}" text-anchor="end" class="axt">${shortDate(series[series.length - 1].d)}</text>
+    </svg>
+    <div class="tip" id="balTip">Lowest: <b class="num">${fmt(low.v)}</b> on ${niceDate(low.d, false)}${below ? ` · <span class="lvl ${present.some((s) => alertLevel(s.v) === 'crit') ? 'crit' : 'warn'}">${below} day${below === 1 ? '' : 's'} below a limit</span>` : ''}</div>`;
+  }
+
+  function dailyChart(dayList, dIn, dOut) {
+    // One scale for both directions (spending sets it); very large money-in days are cut off and labelled.
+    const scale = Math.max(...dOut, 1);
+    const IN_H = 40, OUT_H = 90;
+    return `<div class="dchart" id="dailyBars">${dayList.map((d, i) => {
+      const ih = dIn[i] ? Math.max(3, (dIn[i] / scale) * OUT_H) : 0; const clipped = ih > IN_H;
+      const oh = dOut[i] ? Math.max(3, (dOut[i] / scale) * OUT_H) : 0;
+      return `<div class="day" data-i="${i}">
+        <div class="inz">${clipped ? `<span class="cap">${dIn[i] >= 1000 ? (dIn[i] / 1000).toFixed(1) + 'k' : Math.round(dIn[i])}</span>` : ''}<div class="bi ${clipped ? 'clip' : ''}" style="height:${Math.min(ih, IN_H)}px;animation-delay:${i * 10}ms"></div></div>
+        <div class="outz"><div class="bo" style="height:${oh}px;animation-delay:${i * 10}ms"></div></div></div>`;
+    }).join('')}</div>
+    <div class="axis"><span>${shortDate(dayList[0])}</span><span>${shortDate(dayList[Math.floor(dayList.length / 2)])}</span><span>${shortDate(dayList[dayList.length - 1])}</span></div>
+    <div class="legend-row"><span><i style="background:var(--in)"></i>Money in</span><span><i style="background:var(--spend)"></i>Spent</span></div>`;
+  }
+
+  function trendChart(periods, tIn, tOut, cur) {
+    const max = Math.max(...tIn, ...tOut, 1);
+    const k = (v) => (v >= 1000 ? (v / 1000).toFixed(1) + 'k' : Math.round(v));
+    return `<div class="trend">${periods.map((q, i) => `<div class="col ${q.start === cur.start ? 'cur' : ''}" data-start="${q.start}" title="${esc(q.label)}: in ${fmt(tIn[i])}, spent ${fmt(tOut[i])}">
+      <div class="pair"><div class="bwrap"><span class="v num">${tIn[i] && q.start === cur.start ? k(tIn[i]) : ''}</span><div class="b bin" style="height:${(tIn[i] / max) * 92}px;animation-delay:${i * 60}ms"></div></div>
+      <div class="bwrap"><span class="v num">${tOut[i] && q.start === cur.start ? k(tOut[i]) : ''}</span><div class="b bout" style="height:${(tOut[i] / max) * 92}px;animation-delay:${i * 60 + 30}ms"></div></div></div>
+      <span class="m">${esc(q.short)}</span></div>`).join('')}</div>`;
+  }
+
+  function donut(segs, total) {
+    const r = 52, C = 2 * Math.PI * r, gap = segs.length > 1 ? 3 : 0;
+    let off = 0;
+    const parts = segs.map((s) => {
+      const len = total ? (s.amt / total) * C : 0;
+      const seg = `<circle class="seg" data-cat="${s.id}" cx="70" cy="70" r="${r}" stroke="${s.color}" stroke-dasharray="0 ${C}" data-len="${Math.max(0, len - gap)}" data-c="${C}" stroke-dashoffset="${-off}" transform="rotate(-90 70 70)"><title>${esc(s.name)}: ${fmt(s.amt)}</title></circle>`;
+      off += len; return seg;
+    }).join('');
+    requestAnimationFrame(() => requestAnimationFrame(() => $$('.donut .seg').forEach((c) => c.setAttribute('stroke-dasharray', `${c.dataset.len} ${c.dataset.c}`))));
+    return `<svg class="donut" viewBox="0 0 140 140" role="img" aria-label="Spending by category"><circle cx="70" cy="70" r="${r}" fill="none" stroke="var(--surface-2)" stroke-width="18"/>${parts}
+      <text x="70" y="64" text-anchor="middle" font-size="10" fill="var(--text-2)">spent</text><text x="70" y="81" text-anchor="middle" font-size="14" font-weight="750" fill="var(--text)">${fmt0(total).replace('MYR ', 'RM')}</text></svg>`;
+  }
+
+  /* ================= Upload & review ================= */
+  $('#fileInput').addEventListener('change', (e) => { const files = [...e.target.files]; e.target.value = ''; if (files.length) readFiles(files); });
+
+  function renderUpload() {
+    const v = $('#view-upload');
+    if (ui.review && ui.review.items) return renderReview();
+    if (ui.review && ui.review.reading) return renderReading();
+    v.innerHTML = `
+      <div class="drop">
+        <svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="var(--navy-2)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg>
+        <h2 style="margin:10px 0 4px">Add screenshots or statements</h2>
+        <div class="muted small">RHB app or website screenshots, or PDF statements. You can pick several at once.</div>
+        <button class="btn primary big-btn" id="pick">Choose files</button>
+      </div>
+      <div class="card" style="margin-top:14px"><h2>Tips for the best reading</h2>
+        <div class="small muted">• Screenshots from the RHB <b>website</b> include your balance, so they keep the top bar exact.<br>
+        • Overlapping screenshots are fine. Repeats are flagged before anything is saved.<br>
+        • Nothing leaves your phone. Reading happens right here.</div>
+      </div>`;
+    $('#pick').onclick = () => $('#fileInput').click();
+  }
+
+  function renderReading() {
+    const r = ui.review.reading;
+    $('#view-upload').innerHTML = `<div class="card"><h2><span class="spin"></span>&nbsp; Reading ${r.i} of ${r.n}…</h2>
+      <div class="muted small" id="readMsg">${esc(r.msg || '')}</div><div class="progress"><div id="readBar" style="width:${r.pct || 0}%"></div></div></div>`;
+  }
+  function setReading(patch) {
+    Object.assign(ui.review.reading, patch);
+    if (ui.tab !== 'upload') return;
+    const bar = $('#readBar'); if (!bar) return renderReading();
+    bar.style.width = (ui.review.reading.pct || 0) + '%';
+    $('#readMsg').textContent = ui.review.reading.msg || '';
+    $('#view-upload h2').innerHTML = `<span class="spin"></span>&nbsp; Reading ${ui.review.reading.i} of ${ui.review.reading.n}…`;
+  }
+
+  async function readFiles(files) {
+    busy = true;
+    ui.review = { reading: { i: 0, n: files.length, pct: 0, msg: '' } };
+    if (ui.tab !== 'upload') go('upload'); else renderReading();
+    const items = []; const sources = []; const problems = [];
+    // Screenshots are usually named by the time they were taken, so this keeps them in scrolling order.
+    files = [...files].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    let carryDate = null; let order = 0;
+    for (let fi = 0; fi < files.length; fi++) {
+      const f = files[fi];
+      setReading({ i: fi + 1, pct: (fi / files.length) * 100, msg: f.name });
+      try {
+        const isPdf = f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
+        const res = isPdf ? await readPdf(f, (p, msg) => setReading({ pct: ((fi + p) / files.length) * 100, msg }))
+          : await readImage(f, (p, msg) => setReading({ pct: ((fi + p) / files.length) * 100, msg }), carryDate);
+        if (!isPdf) carryDate = res.lastDate || carryDate;
+        sources.push({ fileKey: fi, file: f, kind: isPdf ? 'pdf' : 'screenshot', count: res.txns.length, period: res.period, thumb: res.thumb });
+        if (!res.txns.length) problems.push(`${f.name}: no transactions found`);
+        res.txns.forEach((t, i) => items.push({ ...t, key: `${fi}:${i}`, fileKey: fi, seq: isPdf ? i : 1e6 - order++,
+          category: P.guessCategory(t, S.rules), guess: P.guessCategory(t, S.rules), include: true }));
+      } catch (e) {
+        console.error(e);
+        problems.push(`${f.name}: ${e.message || 'could not be read'}`);
+        sources.push({ fileKey: fi, file: f, kind: 'screenshot', count: 0, error: true });
+      }
+    }
+    const account = S.accounts.find((a) => a.id === S.settings.lastAccount) ? S.settings.lastAccount : S.accounts[0].id;
+    applyDups(items, account);
+    // Where screenshots show balances, check each one follows from the one before it.
+    const shotRun = items.filter((i) => !i.dup && sources[i.fileKey].kind === 'screenshot').sort((a, b) => -order2(a, b));
+    const breaks = P.balanceBreaks(shotRun);
+    for (const b of breaks) { shotRun[b].balanceWarn = true; shotRun[b + 1].balanceWarn = true; }
+    const withBal = shotRun.filter((i) => i.balance != null).length;
+    ui.review = { items, sources, problems, keepFiles: true, account, balanceOk: withBal >= 2 && !breaks.length, balanceChecked: withBal, breaks: breaks.length };
+    busy = false; lastActive = Date.now();
+    if (ui.tab === 'upload') renderReview();
+    else toast('Your files are read and ready to review.');
+  }
+
+  // Repeats are only checked against the same account.
+  function applyDups(items, accountId) {
+    const dups = P.findDuplicates(items, S.txns.filter((t) => t.accountId === accountId));
+    for (const it of items) {
+      it.dup = dups.get(it.key) || null;
+      if (!it.userSet) it.include = !it.dup;
+    }
+  }
+  function renderReview() {
+    const R = ui.review; const v = $('#view-upload');
+    const sel = R.items.filter((i) => i.include).length;
+    const dupN = R.items.filter((i) => i.dup).length;
+    const catOpts = (cur) => S.categories.map((c) => `<option value="${c.id}" ${c.id === cur ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+    v.innerHTML = `
+      <div class="card"><h2>Check what I read</h2>
+        <div class="small muted">${R.items.length} transaction${R.items.length === 1 ? '' : 's'} from ${R.sources.length} file${R.sources.length === 1 ? '' : 's'}.
+        ${dupN ? `<b>${dupN}</b> look like repeats, so they're unticked.` : 'No repeats found.'} Fix anything that looks wrong, then save.</div>
+        ${R.balanceOk ? `<div class="banner info" style="margin:10px 0 0">✅ <div>Balances check out: all ${R.balanceChecked} balances follow on from each other, so the amounts look right.</div></div>` : ''}
+        ${R.breaks ? `<div class="banner warn" style="margin:10px 0 0">⚠️ <div>${R.breaks} place${R.breaks === 1 ? '' : 's'} where the balance doesn't add up. Check the entries marked below.</div></div>` : ''}
+        ${R.problems.length ? `<div class="banner warn" style="margin:10px 0 0">⚠️ <div>${R.problems.map(esc).join('<br>')}</div></div>` : ''}
+        <label class="field" style="margin:12px 0 4px"><span>Which account are these from?</span><select id="rvAcct">${S.accounts.map((a) => `<option value="${a.id}" ${a.id === R.account ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}<option value="__new">＋ Add another account…</option></select></label>
+        <label class="row small" style="margin-top:10px"><input type="checkbox" id="keepFiles" ${R.keepFiles ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--navy)"> Keep a copy of the files in the tracker</label>
+      </div>
+      ${R.items.map((it, idx) => `
+        <div class="rv ${it.dup ? 'dup' : ''} ${it.include ? '' : 'off'}" data-idx="${idx}">
+          <div class="top">
+            <input type="checkbox" data-f="include" ${it.include ? 'checked' : ''} aria-label="Include">
+            <div style="flex:1;min-width:0">
+              <div class="row between"><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.desc)}</b><span class="amt num ${it.dir}">${it.dir === 'out' ? '−' : '+'}${fmt(it.amount)}</span></div>
+              <div class="tiny">${niceDate(it.date)} · ${esc(R.sources[it.fileKey].file.name)}${it.balance != null ? ' · balance ' + fmt(it.balance) : ''}</div>
+              <div style="margin-top:4px">${it.dateCheck ? '<span class="tag dup">Date not on screenshot, please check</span> ' : ''}${it.balanceWarn ? '<span class="tag dup">Balance doesn\'t add up here</span> ' : ''}${it.dup ? `<span class="tag dup">${it.dup.level === 'likely' ? 'Likely repeat' : 'Possible repeat'} of ${esc(it.dup.match.desc)}, ${niceDate(it.dup.match.date, false)}${it.dup.where === 'batch' ? ' (in this upload)' : ''}</span>` : '<span class="tag new">New</span>'}</div>
+            </div>
+          </div>
+          <details style="margin-top:6px"><summary class="small muted">Edit details</summary>
+            <div class="grid">
+              <input class="full" type="text" data-f="desc" value="${esc(it.desc)}" aria-label="Description">
+              <input type="date" data-f="date" value="${it.date}" aria-label="Date">
+              <input type="number" inputmode="decimal" step="0.01" data-f="amount" value="${it.amount}" aria-label="Amount">
+              <div class="dir-toggle"><button data-dir="out" class="out ${it.dir === 'out' ? 'on' : ''}">Money out</button><button data-dir="in" class="in ${it.dir === 'in' ? 'on' : ''}">Money in</button></div>
+              <select data-f="category" aria-label="Category">${catOpts(it.category)}</select>
+              <input class="full" type="text" data-f="detail" value="${esc(it.detail)}" placeholder="Notes" aria-label="Notes">
+            </div>
+          </details>
+          ${it.dup ? '' : `<div class="row small" style="margin-top:4px"><span class="muted">Category:</span><select data-f="category" style="width:auto;padding:5px 8px;font-size:13px">${catOpts(it.category)}</select></div>`}
+        </div>`).join('')}
+      <div class="sticky-actions"><button class="btn" id="rvCancel">Cancel</button><button class="btn primary" id="rvSave">Save ${sel}</button></div>`;
+
+    $('#keepFiles').onchange = (e) => { R.keepFiles = e.target.checked; };
+    $('#rvAcct').onchange = async (e) => {
+      let id = e.target.value;
+      if (id === '__new') {
+        const name = await askText('Name of the account (for example Maybank Savings)', 'Account name');
+        if (!name) { e.target.value = R.account; return; }
+        id = 'a' + uid().slice(0, 8); S.accounts.push({ id, name: name.trim(), start: null }); await saveState();
+      }
+      R.account = id; applyDups(R.items, id); renderReview();
+    };
+    $$('.rv', v).forEach((card) => {
+      const it = R.items[+card.dataset.idx];
+      card.addEventListener('change', (e) => {
+        const f = e.target.dataset.f; if (!f) return;
+        if (f === 'include') { it.include = e.target.checked; it.userSet = true; card.classList.toggle('off', !it.include); $('#rvSave').textContent = `Save ${R.items.filter((i) => i.include).length}`; return; }
+        if (f === 'amount') it.amount = P.round2(parseFloat(e.target.value) || 0);
+        else it[f] = e.target.value;
+        if (f === 'category') $$('select[data-f=category]', card).forEach((s) => { s.value = it.category; });
+        if (f === 'desc' || f === 'amount' || f === 'date') { const top = card.querySelector('.top b'); top.textContent = it.desc; card.querySelector('.amt').textContent = (it.dir === 'out' ? '−' : '+') + fmt(it.amount); }
+      });
+      $$('.dir-toggle button', card).forEach((b) => b.addEventListener('click', () => {
+        it.dir = b.dataset.dir;
+        $$('.dir-toggle button', card).forEach((x) => x.classList.toggle('on', x === b));
+        const a = card.querySelector('.amt'); a.className = 'amt num ' + it.dir; a.textContent = (it.dir === 'out' ? '−' : '+') + fmt(it.amount);
+      }));
+    });
+    $('#rvCancel').onclick = () => { ui.review = null; renderUpload(); };
+    $('#rvSave').onclick = saveReview;
+  }
+
+  async function saveReview() {
+    const R = ui.review; const btn = $('#rvSave'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
+    busy = true;
+    try {
+      const now = new Date();
+      const day = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+      const hm = `${pad(now.getHours())}${pad(now.getMinutes())}`;
+      const path = `${day.slice(0, 4)}/${day.slice(0, 7)}/${day}`;
+      const fileIds = {};
+      if (R.keepFiles) {
+        let n = 1;
+        for (const s of R.sources) {
+          const ext = (s.file.name.match(/\.([a-z0-9]+)$/i) || [, s.kind === 'pdf' ? 'pdf' : 'jpg'])[1].toLowerCase();
+          let name;
+          let stem;
+          do { stem = `${day}_${hm}_${pad(n++)}`; } while (S.files.some((f) => f.path === path && f.name.startsWith(stem + '.')));
+          name = `${stem}.${ext}`;
+          const id = uid();
+          const bytes = await s.file.arrayBuffer();
+          const rec = await encrypt(KEY, bytes);
+          let thumb = null;
+          if (s.thumb) thumb = await encrypt(KEY, await s.thumb.arrayBuffer());
+          await DB.put('files', id, { iv: rec.iv, data: rec.data, thumb });
+          S.files.push({ id, name, path, mime: s.file.type || (s.kind === 'pdf' ? 'application/pdf' : 'image/jpeg'), kind: s.kind, size: bytes.byteLength,
+            uploadedAt: now.getTime(), origName: s.file.name, hasThumb: !!thumb });
+          fileIds[s.fileKey] = id;
+        }
+      }
+      S.settings.lastAccount = R.account;
+      let added = 0;
+      for (const it of R.items) {
+        if (!it.include) continue;
+        S.txns.push({ id: uid(), date: it.date, desc: it.desc.trim() || 'Unknown', detail: it.detail || '', amount: P.round2(+it.amount),
+          dir: it.dir, balance: it.balance ?? null, category: it.category, accountId: R.account, serial: it.serial || '', seq: it.seq || 0,
+          fileId: fileIds[it.fileKey] || null, source: R.sources[it.fileKey].kind, addedAt: now.getTime() });
+        if (it.category !== it.guess) S.rules[P.normKey(it.desc)] = it.category;
+        added++;
+      }
+      await saveState();
+      ui.review = null;
+      busy = false;
+      toast(`Saved ${added} transaction${added === 1 ? '' : 's'}.`, true);
+      const b = computeBalance(); const lvl = b && alertLevel(b.value);
+      if (lvl) setTimeout(() => toast(lvl === 'crit' ? `🔴 Balance ${fmt(b.value)} is below your critical limit.` : `🟠 Balance ${fmt(b.value)} is below your warning limit.`), 2600);
+      ui.anchor = null;
+      go('home');
+    } catch (e) {
+      console.error(e); busy = false; btn.disabled = false; btn.textContent = 'Try again';
+      toast('Something went wrong while saving: ' + (e.message || e));
+    }
+  }
+
+  /* ----- Reading PDFs ----- */
+  let pdfjsLib = null;
+  async function loadPdfJs() {
+    if (pdfjsLib) return pdfjsLib;
+    pdfjsLib = await import('./pdf.min.js');
+    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdf.worker.min.js', location.href).href;
+    return pdfjsLib;
+  }
+  async function readPdf(file, progress) {
+    const pdfjs = await loadPdfJs();
+    const task = pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false });
+    task.onPassword = async (cb, reason) => {
+      const pw = await askText(reason === 2 ? 'That password was wrong. Try again.' : `${file.name} is password-protected`, 'Statement password', true);
+      if (pw == null) task.destroy(); else cb(pw);
+    };
+    const doc = await task.promise;
+    const items = [];
+    for (let p = 1; p <= doc.numPages; p++) {
+      progress((p - 1) / doc.numPages, `Page ${p} of ${doc.numPages}`);
+      const page = await doc.getPage(p);
+      const tc = await page.getTextContent();
+      for (const it of tc.items) if (it.str) items.push({ str: it.str, x: it.transform[4], y: it.transform[5], page: p });
+    }
+    const res = P.parseStatement(P.pdfItemsToRows(items));
+    if (!res.txns.length && items.length < 20) throw new Error('this PDF has no readable text (it may be a scanned image)');
+    let thumb = null;
+    try {
+      const page = await doc.getPage(1); const vp = page.getViewport({ scale: 1 }); const sc = 300 / vp.width;
+      const c = document.createElement('canvas'); const v2 = page.getViewport({ scale: sc }); c.width = v2.width; c.height = v2.height;
+      await page.render({ canvasContext: c.getContext('2d'), viewport: v2 }).promise;
+      thumb = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.7));
+    } catch { /* thumbnail is optional */ }
+    return { txns: res.txns, period: res.period, thumb };
+  }
+
+  /* ----- Reading screenshots (OCR) ----- */
+  let tessWorker = null; let tessLoading = null; let ocrLog = null;
+  function loadScript(src) {
+    return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('could not load the reading tool. Connect to the internet once so it can download.')); document.head.appendChild(s); });
+  }
+  async function getWorker() {
+    if (tessWorker) return tessWorker;
+    if (!tessLoading) tessLoading = (async () => {
+      if (!window.Tesseract) await loadScript(TESS);
+      tessWorker = await Tesseract.createWorker('eng', 1, { logger: (m) => ocrLog && ocrLog(m) });
+      try { localStorage.setItem('ocrReady', '1'); } catch { /* ignore */ }
+      return tessWorker;
+    })().catch((e) => { tessLoading = null; throw e; });
+    return tessLoading;
+  }
+  // Download the reading tool in the background once, so it is there when offline later.
+  async function warmUpOcr() {
+    try { if (localStorage.getItem('ocrReady') === '1' && !navigator.onLine) return; } catch { /* ignore */ }
+    if (!navigator.onLine) return;
+    try { await getWorker(); } catch { /* try again next time */ }
+  }
+
+  function classifyColour(ctx, b) {
+    const w = Math.max(1, Math.round(b.x1 - b.x0)), h = Math.max(1, Math.round(b.y1 - b.y0));
+    const d = ctx.getImageData(Math.round(b.x0), Math.round(b.y0), w, h).data;
+    let red = 0, green = 0; const n = w * h;
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i], g = d[i + 1], bb = d[i + 2];
+      if (r > g + 50 && r > bb + 50) red++;
+      else if (g > r + 40 && g > bb + 15) green++;
+    }
+    if (Math.max(red, green) / n < 0.04) return 'grey'; // dark, grey or blue text
+    return red >= green ? 'red' : 'green';
+  }
+  function flattenWords(data) {
+    if (data.words && data.words.length) return data.words;
+    const out = [];
+    for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) for (const w of l.words || []) out.push(w);
+    return out;
+  }
+  // Cut tall screenshots at blank rows so no text line is split.
+  function findCut(ctx, w, target, search) {
+    const y0 = Math.max(0, target - search);
+    const d = ctx.getImageData(0, y0, w, search).data;
+    let best = target, bestRange = Infinity;
+    for (let row = search - 1; row >= 0; row--) {
+      let mn = 255, mx = 0;
+      for (let x = 0; x < w; x += 3) { const i = (row * w + x) * 4; const l = (d[i] * 3 + d[i + 1] * 6 + d[i + 2]) / 10; if (l < mn) mn = l; if (l > mx) mx = l; }
+      const range = mx - mn;
+      if (range < bestRange - 2) { bestRange = range; best = y0 + row; }
+      if (range < 6) return y0 + row;
+    }
+    return best;
+  }
+
+  async function readImage(file, progress, carryDate) {
+    progress(0.02, 'Preparing the reading tool…');
+    const worker = await getWorker();
+    const bmp = await createImageBitmap(file);
+    const scale = bmp.width < 1000 ? Math.min(3, 1080 / bmp.width) : 1;
+    const W = Math.round(bmp.width * scale), H = Math.round(bmp.height * scale);
+    // Thumbnail
+    const tc = document.createElement('canvas'); tc.width = 240; tc.height = Math.min(480, Math.round((bmp.height / bmp.width) * 240));
+    tc.getContext('2d').drawImage(bmp, 0, 0, bmp.width, (tc.height / 240) * bmp.width, 0, 0, tc.width, tc.height);
+    const thumb = await new Promise((r) => tc.toBlob(r, 'image/jpeg', 0.75));
+    // Chunks for very tall screenshots
+    const CH = 2600;
+    const cuts = [0];
+    if (H > CH * 1.3) {
+      const probe = document.createElement('canvas'); probe.width = W; probe.height = 400;
+      const pctx = probe.getContext('2d', { willReadFrequently: true });
+      let y = 0;
+      while (H - y > CH * 1.3) {
+        const target = y + CH;
+        pctx.clearRect(0, 0, W, 400);
+        pctx.drawImage(bmp, 0, (target - 400) / scale, bmp.width, 400 / scale, 0, 0, W, 400);
+        const cut = findCut(pctx, W, 400, 400) + (target - 400);
+        y = cut > y + 200 ? cut : target; cuts.push(y);
+      }
+    }
+    cuts.push(H);
+    const words = [];
+    for (let c = 0; c < cuts.length - 1; c++) {
+      const y0 = cuts[c], h = cuts[c + 1] - y0;
+      const cv = document.createElement('canvas'); cv.width = W; cv.height = h;
+      const ctx = cv.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(bmp, 0, y0 / scale, bmp.width, h / scale, 0, 0, W, h);
+      ocrLog = (m) => { if (m.status === 'recognizing text') progress(0.05 + 0.9 * ((c + m.progress) / (cuts.length - 1)), `Reading text… ${Math.round(((c + m.progress) / (cuts.length - 1)) * 100)}%`); };
+      const { data } = await worker.recognize(cv, {}, { blocks: true });
+      for (const w of flattenWords(data)) {
+        if (!w.text || !w.text.trim()) continue;
+        const b = w.bbox;
+        words.push({ text: w.text, bbox: { x0: b.x0, x1: b.x1, y0: b.y0 + y0, y1: b.y1 + y0 }, colour: classifyColour(ctx, b) });
+      }
+    }
+    ocrLog = null;
+    bmp.close && bmp.close();
+    const { txns, lastDate } = P.parseScreenshotEx({ width: W, height: H, words }, { carryDate });
+    return { txns, thumb, lastDate };
+  }
+
+  /* ================= Transactions ================= */
+  function renderTx() {
+    const v = $('#view-tx'); const F = ui.txFilter;
+    const monthsAvail = [...new Set(S.txns.map((t) => t.date.slice(0, 7)))].sort().reverse();
+    let list = S.txns.filter((t) => (!F.month || t.date.startsWith(F.month)) && (!F.from || (t.date >= F.from && t.date <= F.to)) &&
+      (!F.cat || t.category === F.cat) && (!F.dir || t.dir === F.dir) && (!F.acct || t.accountId === F.acct));
+    if (F.q) { const q = F.q.toLowerCase(); list = list.filter((t) => `${t.desc} ${t.detail} ${t.amount}`.toLowerCase().includes(q)); }
+    list.sort((a, b) => -order(a, b));
+    const groups = new Map(); for (const t of list) { if (!groups.has(t.date)) groups.set(t.date, []); groups.get(t.date).push(t); }
+    const tot = list.reduce((s, t) => s + (t.dir === 'out' ? -t.amount : t.amount), 0);
+    v.innerHTML = `
+      <input type="search" id="txQ" placeholder="Search name, note or amount" value="${esc(F.q)}" style="margin-bottom:8px">
+      <div class="filters">
+        <select id="fMonth"><option value="">All months</option>${monthsAvail.map((m) => `<option value="${m}" ${m === F.month ? 'selected' : ''}>${MONTHS[+m.slice(5) - 1].slice(0, 3)} ${m.slice(0, 4)}</option>`).join('')}</select>
+        <select id="fCat"><option value="">All categories</option>${S.categories.map((c) => `<option value="${c.id}" ${c.id === F.cat ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+        ${S.accounts.length > 1 ? `<select id="fAcct"><option value="">All accounts</option>${S.accounts.map((a) => `<option value="${a.id}" ${a.id === F.acct ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>` : ''}
+        <select id="fDir"><option value="">In & out</option><option value="out" ${F.dir === 'out' ? 'selected' : ''}>Money out</option><option value="in" ${F.dir === 'in' ? 'selected' : ''}>Money in</option></select>
+      </div>
+      ${F.from ? `<button class="chip" id="fPeriod">${esc(F.label || F.from + ' – ' + F.to)} ✕</button>` : ''}
+      <div class="tiny" style="margin:0 4px 4px">${list.length} transaction${list.length === 1 ? '' : 's'} · net ${tot < 0 ? '−' : '+'}${fmt(Math.abs(tot))}</div>
+      ${list.length ? [...groups.entries()].map(([d, ts]) => {
+        const out = ts.filter((t) => t.dir === 'out').reduce((s, t) => s + t.amount, 0);
+        const inn = ts.filter((t) => t.dir === 'in').reduce((s, t) => s + t.amount, 0);
+        const net = inn - out;
+        return `<div class="day-h"><span>${niceDate(d)}</span><span class="num dtot">${inn ? `<span class="amt in">+${fmt(inn)}</span>` : ''}${out ? `<span class="amt out">−${fmt(out)}</span>` : ''}${inn && out ? `<span class="net">net ${net < 0 ? '−' : '+'}${fmt(Math.abs(net))}</span>` : ''}</span></div><div class="tx-group">${ts.map(txRow).join('')}</div>`;
+      }).join('') : `<div class="empty"><p>No transactions match.</p></div>`}`;
+    let qt; $('#txQ').oninput = (e) => { clearTimeout(qt); qt = setTimeout(() => { F.q = e.target.value; renderTx(); const q = $('#txQ'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }, 250); };
+    $('#fMonth').onchange = (e) => { F.month = e.target.value; F.from = F.to = ''; renderTx(); };
+    $('#fAcct') && ($('#fAcct').onchange = (e) => { F.acct = e.target.value; renderTx(); });
+    $('#fPeriod') && ($('#fPeriod').onclick = () => { F.from = F.to = ''; renderTx(); });
+    $('#fCat').onchange = (e) => { F.cat = e.target.value; renderTx(); };
+    $('#fDir').onchange = (e) => { F.dir = e.target.value; renderTx(); };
+    $$('.tx', v).forEach((r) => r.addEventListener('click', () => editTx(r.dataset.id)));
+  }
+  function txRow(t) {
+    const c = catById(t.category);
+    return `<div class="tx" data-id="${t.id}"><div class="dot" style="background:${c.color}">${esc(c.name.slice(0, 1))}</div>
+      <div class="mid"><div class="d1">${esc(t.desc)}</div><div class="d2">${esc(c.name)}${t.detail ? ' · ' + esc(t.detail) : ''}</div></div>
+      <div class="amt num ${t.dir}">${t.dir === 'out' ? '−' : '+'}${fmt(t.amount)}</div></div>`;
+  }
+  function editTx(id) {
+    const t = S.txns.find((x) => x.id === id); if (!t) return;
+    const file = t.fileId && S.files.find((f) => f.id === t.fileId);
+    openSheet(`<h3>Edit transaction</h3>
+      <label class="field"><span>Description</span><input type="text" id="eDesc" value="${esc(t.desc)}"></label>
+      <div class="row"><label class="field" style="flex:1"><span>Date</span><input type="date" id="eDate" value="${t.date}"></label>
+      <label class="field" style="flex:1"><span>Amount (MYR)</span><input type="number" inputmode="decimal" step="0.01" id="eAmt" value="${t.amount}"></label></div>
+      <div class="field"><span>Direction</span><div class="dir-toggle" id="eDir"><button data-dir="out" class="out ${t.dir === 'out' ? 'on' : ''}">Money out</button><button data-dir="in" class="in ${t.dir === 'in' ? 'on' : ''}">Money in</button></div></div>
+      <label class="field"><span>Category</span><select id="eCat">${S.categories.map((c) => `<option value="${c.id}" ${c.id === t.category ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
+      <label class="field"><span>Notes</span><input type="text" id="eNote" value="${esc(t.detail)}"></label>
+      ${S.accounts.length > 1 ? `<label class="field"><span>Account</span><select id="eAcct">${S.accounts.map((a) => `<option value="${a.id}" ${a.id === t.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>` : ''}
+      <label class="row small" style="margin-bottom:12px"><input type="checkbox" id="eSal" ${isSalary(t) ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--navy)"> This is my salary (starts a new pay cycle)</label>
+      ${t.balance != null ? `<div class="tiny" style="margin-bottom:12px">Bank balance after this: ${fmt(t.balance)}</div>` : ''}
+      ${file ? `<button class="btn block" id="eFile" style="margin-bottom:10px">View the ${file.kind === 'pdf' ? 'statement' : 'screenshot'} (${esc(file.name)})</button>` : ''}
+      <div class="row"><button class="btn danger" id="eDel">Delete</button><span class="spacer"></span><button class="btn primary" id="eSave">Save</button></div>`);
+    let dir = t.dir;
+    $$('#eDir button').forEach((b) => b.onclick = () => { dir = b.dataset.dir; $$('#eDir button').forEach((x) => x.classList.toggle('on', x === b)); });
+    $('#eFile') && ($('#eFile').onclick = () => viewFile(file.id));
+    $('#eSave').onclick = async () => {
+      const newCat = $('#eCat').value;
+      Object.assign(t, { desc: $('#eDesc').value.trim() || t.desc, date: $('#eDate').value || t.date, amount: P.round2(parseFloat($('#eAmt').value) || t.amount), dir, category: newCat, detail: $('#eNote').value });
+      S.rules[P.normKey(t.desc)] = newCat;
+      if ($('#eAcct')) t.accountId = $('#eAcct').value;
+      const sal = $('#eSal').checked;
+      const auto = t.dir === 'in' && /PAYROLL|SALARY|GAJI/i.test(`${t.desc} ${t.detail}`);
+      t.salary = sal === auto ? undefined : sal;
+      await saveState(); closeSheet(); render(); toast('Saved.', true);
+    };
+    $('#eDel').onclick = async () => {
+      if (!(await confirmBox('Delete this transaction?', `${t.desc} · ${fmt(t.amount)}`, 'Delete'))) return;
+      S.txns = S.txns.filter((x) => x.id !== id); await saveState(); closeSheet(); render(); toast('Deleted.');
+    };
+  }
+
+  /* ================= Screenshots (folders) ================= */
+  async function renderShots() {
+    const v = $('#view-shots'); const p = ui.shotsPath;
+    const files = S.files;
+    const crumbs = `<div class="crumbs"><button data-lvl="0">All</button>${p.map((seg, i) => `<span class="sep">›</span><button data-lvl="${i + 1}">${esc(seg)}</button>`).join('')}</div>`;
+    if (!files.length) { v.innerHTML = `<div class="empty"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><p>No files kept yet. Screenshots and statements you upload will be filed here by upload date.</p></div>`; return; }
+    if (p.length < 3) {
+      const prefix = p.join('/');
+      const inLevel = files.filter((f) => !prefix || f.path.startsWith(prefix + '/') || f.path === prefix);
+      const groups = new Map();
+      for (const f of inLevel) { const seg = f.path.split('/')[p.length]; groups.set(seg, (groups.get(seg) || 0) + 1); }
+      const label = (seg) => p.length === 1 ? MONTHS[+seg.slice(5) - 1] + ' ' + seg.slice(0, 4) : p.length === 2 ? niceDate(seg) : seg;
+      v.innerHTML = crumbs + `<div class="folders">${[...groups.entries()].sort((a, b) => (a[0] < b[0] ? 1 : -1)).map(([seg, n]) =>
+        `<button class="folder" data-seg="${esc(seg)}"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><div><b>${esc(seg)}</b><span class="tiny">${p.length ? esc(label(seg)) + ' · ' : ''}${n} file${n === 1 ? '' : 's'}</span></div></button>`).join('')}</div>`;
+      $$('.folder', v).forEach((b) => b.onclick = () => { ui.shotsPath = [...p, b.dataset.seg]; renderShots(); });
+    } else {
+      const list = files.filter((f) => f.path === p.join('/')).sort((a, b) => (a.name < b.name ? -1 : 1));
+      v.innerHTML = crumbs + `<div class="thumbs">${list.map((f) => `<button class="thumb" data-id="${f.id}"><div class="img" data-thumb="${f.id}">${f.kind === 'pdf' ? 'PDF' : ''}</div><div class="cap">${esc(f.name)}</div></button>`).join('')}</div>`;
+      $$('.thumb', v).forEach((b) => b.onclick = () => viewFile(b.dataset.id));
+      for (const f of list) if (f.hasThumb) loadThumb(f.id).then((url) => { const el = v.querySelector(`[data-thumb="${f.id}"]`); if (el && url) { el.style.backgroundImage = `url(${url})`; el.textContent = ''; } });
+    }
+    $$('.crumbs button', v).forEach((b) => b.onclick = () => { ui.shotsPath = p.slice(0, +b.dataset.lvl); renderShots(); });
+  }
+  const thumbCache = new Map();
+  async function loadThumb(id) {
+    if (thumbCache.has(id)) return thumbCache.get(id);
+    const rec = await DB.get('files', id); if (!rec || !rec.thumb) return null;
+    const url = URL.createObjectURL(new Blob([await decrypt(KEY, rec.thumb)], { type: 'image/jpeg' }));
+    thumbCache.set(id, url); return url;
+  }
+  async function fileBlob(id) {
+    const meta = S.files.find((f) => f.id === id); const rec = await DB.get('files', id);
+    return new Blob([await decrypt(KEY, rec)], { type: meta.mime });
+  }
+  async function viewFile(id) {
+    const f = S.files.find((x) => x.id === id); if (!f) return;
+    const blob = await fileBlob(id); const url = URL.createObjectURL(blob);
+    const linked = S.txns.filter((t) => t.fileId === id).sort((a, b) => -order(a, b));
+    openSheet(`<h3>${esc(f.name)}</h3>
+      <div class="tiny" style="margin-bottom:10px">Uploaded ${new Date(f.uploadedAt).toLocaleString('en-GB')} · originally “${esc(f.origName)}” · ${(f.size / 1024).toFixed(0)} KB</div>
+      <div class="viewer">${f.kind === 'pdf' ? `<a class="btn primary block" href="${url}" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none">Open the PDF</a>` : `<img src="${url}" alt="Screenshot">`}</div>
+      <h4>${linked.length} transaction${linked.length === 1 ? '' : 's'} from this file</h4>
+      <div class="tx-group">${linked.slice(0, 60).map(txRow).join('')}</div>
+      <div class="row" style="margin-top:16px"><button class="btn danger" id="fDel">Delete file</button><span class="spacer"></span><a class="btn" href="${url}" download="${esc(f.name)}" style="text-decoration:none">Save a copy</a></div>`);
+    $$('.sheet .tx').forEach((r) => r.onclick = () => editTx(r.dataset.id));
+    $('#fDel').onclick = async () => {
+      if (!(await confirmBox('Delete this file?', 'Its transactions stay saved. Only the file is removed.', 'Delete'))) return;
+      await DB.del('files', id); S.files = S.files.filter((x) => x.id !== id); S.txns.forEach((t) => { if (t.fileId === id) t.fileId = null; });
+      await saveState(); closeSheet(); renderShots(); toast('File deleted.');
+    };
+  }
+
+  /* ================= Settings ================= */
+  async function openSettings() {
+    const st = S.settings;
+    let storage = '';
+    try { const e = await navigator.storage.estimate(); const p = navigator.storage.persisted ? await navigator.storage.persisted() : false;
+      storage = `${(e.usage / 1048576).toFixed(1)} MB used${e.quota ? ` of about ${(e.quota / 1073741824).toFixed(1)} GB available` : ''}${p ? ' · protected from clean-up' : ''}`; } catch { storage = 'Unknown'; }
+    const ocr = (() => { try { return localStorage.getItem('ocrReady') === '1'; } catch { return false; } })();
+    const th = Theme.get();
+    openSheet(`<h3>Settings</h3>
+      <h4>Balance alerts</h4><div class="set">
+        <div class="set-row"><div class="grow small muted">Get an alert whenever your balance drops below these amounts.</div></div>
+        <div class="set-row"><div class="grow"><span class="lvl warn">Warning limit</span><div class="tiny">Amber alert</div></div><input type="number" inputmode="decimal" id="sWarnL" value="${st.warnLimit || ''}" placeholder="MYR e.g. 1000"></div>
+        <div class="set-row"><div class="grow"><span class="lvl crit">Critical limit</span><div class="tiny">Red alert</div></div><input type="number" inputmode="decimal" id="sCritL" value="${st.critLimit || ''}" placeholder="MYR e.g. 300"></div>
+      </div>
+      <h4>Spent vs money in</h4><div class="set">
+        <div class="set-row"><div class="grow">Show by</div><select id="sPeriod"><option value="month" ${st.periodMode !== 'cycle' ? 'selected' : ''}>Calendar month</option><option value="cycle" ${st.periodMode === 'cycle' ? 'selected' : ''}>Pay cycle</option></select></div>
+        <div class="set-row"><div class="grow">Pay day if no salary is found<div class="tiny">Pay cycles normally start on the day your salary comes in</div></div><select id="sPayDay"><option value="">Auto (${payDay()})</option>${Array.from({ length: 31 }, (_, i) => `<option value="${i + 1}" ${st.payDay === i + 1 ? 'selected' : ''}>${i + 1}</option>`).join('')}</select></div>
+      </div>
+      <h4>Accounts</h4><div class="set" id="acctList">${S.accounts.map((a) => `<div class="acct" data-id="${a.id}">
+          <input type="text" value="${esc(a.name)}" aria-label="Account name" data-f="name">
+          <div class="row" style="margin-top:6px"><input type="number" inputmode="decimal" data-f="amt" placeholder="Starting balance" value="${a.start ? a.start.amount : ''}" style="flex:1;width:0"><input type="date" data-f="date" value="${a.start ? a.start.date : todayISO()}" style="flex:1;width:0"></div>
+          <div class="tiny" style="margin-top:4px">Starting balance is only used until a website screenshot or statement shows the real one.</div></div>`).join('')}</div>
+      <button class="btn block" id="sAddAcct" style="margin-top:8px">Add another account</button>
+      <h4>Appearance</h4><div class="set">
+        <div class="set-row" style="flex-wrap:wrap"><div class="grow" style="flex-basis:100%">Colour theme</div>
+          <div class="swatches">${Object.entries(Theme.THEMES).map(([k, t]) => `<button class="swatch ${k === th.theme ? 'on' : ''}" data-theme="${k}" style="--c1:${t.a};--c2:${t.a2}" aria-label="${t.name}"><span></span><small>${t.name}</small></button>`).join('')}</div></div>
+        <div class="set-row"><div class="grow">Light or dark</div><select id="sMode"><option value="auto" ${th.mode === 'auto' ? 'selected' : ''}>Follow phone</option><option value="light" ${th.mode === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${th.mode === 'dark' ? 'selected' : ''}>Dark</option></select></div>
+      </div>
+      <h4>Security</h4><div class="set">
+        <div class="set-row"><div class="grow">Lock after</div><select id="sLock">${[1, 2, 5, 10].map((n) => `<option ${n === st.autoLockMin ? 'selected' : ''} value="${n}">${n} min</option>`).join('')}</select></div>
+        <div class="set-row"><div class="grow">Change PIN</div><button class="link" id="sPin">Change</button></div>
+      </div>
+      <h4>Backup</h4><div class="set">
+        <div class="set-row"><div class="grow">Last backup<div class="tiny">${st.lastBackup ? new Date(st.lastBackup).toLocaleString('en-GB') : 'Never'}</div></div><button class="link" id="sBackup">Back up now</button></div>
+        <div class="set-row"><div class="grow">Remind me every</div><select id="sRemind">${[3, 7, 14, 30].map((n) => `<option ${n === st.backupDays ? 'selected' : ''} value="${n}">${n} days</option>`).join('')}</select></div>
+        <div class="set-row"><div class="grow">Restore from a backup<div class="tiny">Replaces everything on this phone</div></div><button class="link" id="sRestore">Restore</button></div>
+        <div class="set-row"><div class="grow">Export files unlocked<div class="tiny">Year › month › day folders. Not encrypted.</div></div><button class="link" id="sExport">Export</button></div>
+      </div>
+      <h4>Categories</h4><div class="set" id="catList">${S.categories.map(catRow).join('')}</div>
+      <button class="btn block" id="sAddCat" style="margin-top:8px">Add a category</button>
+      <h4>Storage & offline</h4><div class="set">
+        <div class="set-row"><div class="grow">Storage<div class="tiny">${esc(storage)}</div></div><button class="link" id="sPersist">Protect</button></div>
+        <div class="set-row"><div class="grow">Screenshot reader<div class="tiny">${ocr ? 'Downloaded on this phone.' : 'Not downloaded yet. Needs internet once.'}</div></div><button class="link" id="sOcr">${ocr ? 'Check' : 'Download'}</button></div>
+      </div>
+      <h4>Danger zone</h4><div class="set">
+        <div class="set-row"><div class="grow">Delete all data</div><button class="link" id="sWipe" style="color:var(--out)">Delete</button></div>
+      </div>
+      <div class="credit">Spending Tracker · Created by ShelGeek</div>`);
+
+    const saveSettings = async () => { await saveState(); render(); };
+    const limit = (id, key) => { $(id).onchange = (e) => { const n = parseFloat(e.target.value); st[key] = isFinite(n) && n > 0 ? P.round2(n) : 0;
+      if (st.warnLimit && st.critLimit && st.critLimit > st.warnLimit) toast('Tip: the critical limit is usually lower than the warning limit.');
+      saveSettings(); }; };
+    limit('#sWarnL', 'warnLimit'); limit('#sCritL', 'critLimit');
+    $('#sPeriod').onchange = (e) => { st.periodMode = e.target.value; saveSettings(); };
+    $('#sPayDay').onchange = (e) => { st.payDay = e.target.value ? +e.target.value : 0; saveSettings(); };
+    $$('#acctList .acct').forEach((row) => row.addEventListener('change', async () => {
+      const a = S.accounts.find((x) => x.id === row.dataset.id);
+      a.name = row.querySelector('[data-f=name]').value.trim() || a.name;
+      const amt = parseFloat(row.querySelector('[data-f=amt]').value);
+      a.start = isFinite(amt) ? { amount: P.round2(amt), date: row.querySelector('[data-f=date]').value || todayISO() } : null;
+      await saveSettings();
+    }));
+    $('#sAddAcct').onclick = async () => { const name = await askText('Name of the account (for example Maybank Savings)', 'Account name'); if (!name) return;
+      S.accounts.push({ id: 'a' + uid().slice(0, 8), name: name.trim(), start: null }); await saveState(); openSettings(); };
+    $$('.swatch').forEach((b) => b.onclick = () => { Theme.set({ theme: b.dataset.theme }); $$('.swatch').forEach((x) => x.classList.toggle('on', x === b)); render(); });
+    $('#sMode').onchange = (e) => { Theme.set({ mode: e.target.value }); render(); };
+    $('#sLock').onchange = (e) => { st.autoLockMin = +e.target.value; saveSettings(); };
+    $('#sRemind').onchange = (e) => { st.backupDays = +e.target.value; saveSettings(); };
+    $('#sPin').onclick = changePin;
+    $('#sBackup').onclick = backup;
+    $('#sRestore').onclick = () => $('#restoreInput').click();
+    $('#sExport').onclick = exportFiles;
+    $('#sPersist').onclick = async () => { const ok = navigator.storage && navigator.storage.persist ? await navigator.storage.persist() : false; toast(ok ? 'Storage is protected from automatic clean-up.' : "Chrome didn't allow it yet. Adding the app to your home screen usually helps."); };
+    $('#sOcr').onclick = async () => { toast('Downloading the screenshot reader…'); try { await getWorker(); toast('Screenshot reader is ready for offline use.', true); openSettings(); } catch (e) { toast(e.message); } };
+    $('#sWipe').onclick = wipe;
+    $('#sAddCat').onclick = async () => { const name = await askText('Name of the new category', 'Category name'); if (!name) return;
+      S.categories.splice(S.categories.length - 1, 0, { id: 'c' + uid().slice(0, 8), name, color: '#3b82f6', counts: true }); await saveState(); openSettings(); };
+    bindCatRows();
+  }
+  function catRow(c) {
+    return `<div class="cat-row" data-id="${c.id}"><input type="color" value="${c.color}" aria-label="Colour"><input type="text" value="${esc(c.name)}" aria-label="Name">
+      <label><input type="checkbox" ${c.counts !== false ? 'checked' : ''}>counts</label></div>`;
+  }
+  function bindCatRows() {
+    $$('#catList .cat-row').forEach((r) => {
+      const c = S.categories.find((x) => x.id === r.dataset.id);
+      r.addEventListener('change', async (e) => {
+        if (e.target.type === 'color') c.color = e.target.value;
+        if (e.target.type === 'text') c.name = e.target.value.trim() || c.name;
+        if (e.target.type === 'checkbox') c.counts = e.target.checked;
+        await saveState(); render();
+      });
+    });
+  }
+
+  async function changePin() {
+    closeSheet();
+    const newPin = await new Promise((res) => { lockResolver = res; showLock('change-new', 'Change PIN', 'Choose a new PIN of at least 6 digits'); });
+    $('#lock').classList.remove('hidden'); lockMsg('Re-encrypting your data…'); busy = true;
+    try {
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const nk = await deriveKey(newPin, salt);
+      for (const f of S.files) {
+        const rec = await DB.get('files', f.id); if (!rec) continue;
+        const data = await encrypt(nk, await decrypt(KEY, rec));
+        const thumb = rec.thumb ? await encrypt(nk, await decrypt(KEY, rec.thumb)) : null;
+        await DB.put('files', f.id, { iv: data.iv, data: data.data, thumb });
+      }
+      KEY = nk;
+      META = { salt, iter: ITER, pinLen: newPin.length, verifier: await encrypt(KEY, enc.encode('ok')), created: META.created };
+      await saveState(); await DB.put('meta', 'main', META);
+      thumbCache.clear();
+      $('#lock').classList.add('hidden'); busy = false; toast('PIN changed.', true);
+    } catch (e) { busy = false; $('#lock').classList.add('hidden'); toast('Could not change the PIN: ' + e.message); }
+  }
+
+  /* ----- Backup / restore / export ----- */
+  function download(blob, name) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+  }
+  async function backup() {
+    toast('Preparing your backup…');
+    S.settings.lastBackup = Date.now();
+    await saveState();
+    const zip = new JSZip();
+    const stateRec = await DB.get('state', 'main');
+    const filesIndex = [];
+    for (const f of S.files) {
+      const rec = await DB.get('files', f.id); if (!rec) continue;
+      const p = `files/${f.path}/${f.name}.enc`;
+      zip.file(p, pack(rec));
+      let tp = null; if (rec.thumb) { tp = `thumbs/${f.id}.enc`; zip.file(tp, pack(rec.thumb)); }
+      filesIndex.push({ id: f.id, path: p, thumb: tp });
+    }
+    zip.file('state.enc', pack(stateRec));
+    zip.file('manifest.json', JSON.stringify({ format: 'spending-tracker-backup', v: 1, created: new Date().toISOString(),
+      salt: b64(META.salt), iter: META.iter, pinLen: META.pinLen, verifier: b64(pack(META.verifier)), files: filesIndex }, null, 1));
+    zip.file('README.txt', 'Encrypted backup from Spending Tracker. Restore it in the app (Settings > Restore) with the PIN that was in use when it was made.');
+    const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+    download(blob, `spending-backup-${todayISO()}.zip`);
+    render();
+    toast('Backup saved to your Downloads. Keep it somewhere safe, like Google Drive.', true);
+  }
+
+  $('#restoreInput').addEventListener('change', async (e) => {
+    const file = e.target.files[0]; e.target.value = ''; if (!file) return;
+    try {
+      const zip = await JSZip.loadAsync(file);
+      const man = JSON.parse(await zip.file('manifest.json').async('string'));
+      if (man.format !== 'spending-tracker-backup') throw new Error('this is not a Spending Tracker backup');
+      if (S && !(await confirmBox('Restore this backup?', `Made ${new Date(man.created).toLocaleString('en-GB')}. Everything currently on this phone will be replaced.`, 'Restore'))) return;
+      closeSheet();
+      const salt = unb64(man.salt); const verifier = unpack(unb64(man.verifier));
+      let key = null;
+      for (;;) {
+        const pin = await new Promise((res) => { lockResolver = res; showLock('restore', 'Restore backup', 'Enter the PIN that was used when this backup was made'); });
+        lockMsg('Checking…');
+        try { key = await deriveKey(pin, salt, man.iter); await decrypt(key, verifier); break; } catch { shakeDots(); lockMsg('That PIN does not open this backup.'); await new Promise((r) => setTimeout(r, 900)); }
+      }
+      lockMsg('Restoring…');
+      const stateRec = unpack(await zip.file('state.enc').async('uint8array'));
+      await decryptJSON(key, stateRec); // make sure it opens
+      await DB.clear('files');
+      for (const f of man.files) {
+        const data = unpack(await zip.file(f.path).async('uint8array'));
+        const thumb = f.thumb && zip.file(f.thumb) ? unpack(await zip.file(f.thumb).async('uint8array')) : null;
+        await DB.put('files', f.id, { iv: data.iv, data: data.data, thumb });
+      }
+      META = { salt, iter: man.iter, pinLen: man.pinLen, verifier, created: Date.now() };
+      await DB.put('state', 'main', stateRec); await DB.put('meta', 'main', META);
+      KEY = key; S = await decryptJSON(KEY, stateRec); migrate(); thumbCache.clear(); shownBal = null;
+      onUnlocked(); toast('Backup restored. Your PIN is now the one from the backup.', true);
+    } catch (err) {
+      console.error(err); toast('Could not restore: ' + (err.message || err));
+      if (!KEY) showLock(META ? 'unlock' : 'create', 'Spending Tracker', META ? 'Enter your PIN' : 'Choose a PIN of at least 6 digits');
+    }
+  });
+  $('#restoreLink').addEventListener('click', () => $('#restoreInput').click());
+
+  async function exportFiles() {
+    if (!S.files.length) return toast('There are no files to export yet.');
+    if (!(await confirmBox('Export files unlocked?', 'The zip will NOT be encrypted. Anyone who opens it can see your screenshots and statements.', 'Export'))) return;
+    toast('Preparing the zip…');
+    const zip = new JSZip();
+    for (const f of S.files) zip.file(`${f.path}/${f.name}`, await fileBlob(f.id));
+    download(await zip.generateAsync({ type: 'blob', compression: 'STORE' }), `spending-files-${todayISO()}.zip`);
+  }
+
+  async function wipe() {
+    if (!(await confirmBox('Delete everything?', 'All transactions, files and settings on this phone will be erased. This cannot be undone unless you have a backup.', 'Delete everything'))) return;
+    const pin = await askText('Type your PIN to confirm', 'PIN', true, 'numeric');
+    if (!pin) return;
+    try { const k = await deriveKey(pin, META.salt, META.iter); await decrypt(k, META.verifier); } catch { return toast('Wrong PIN. Nothing was deleted.'); }
+    await DB.clear('files'); await DB.clear('state'); await DB.clear('meta');
+    KEY = null; S = null; META = null; closeSheet();
+    $('#app').classList.add('hidden');
+    showLock('create', 'Welcome', 'Choose a PIN of at least 6 digits');
+    toast('All data deleted.');
+  }
+
+  /* ================= Sheets, dialogs, toasts ================= */
+  function openSheet(html) {
+    closeSheet();
+    const scrim = document.createElement('div'); scrim.className = 'scrim'; scrim.onclick = closeSheet;
+    const sh = document.createElement('div'); sh.className = 'sheet'; sh.setAttribute('role', 'dialog'); sh.innerHTML = '<div class="grab"></div><button class="close" aria-label="Close">✕</button>' + html;
+    sh.querySelector('.close').onclick = closeSheet;
+    document.body.append(scrim, sh);
+    return sh;
+  }
+  function closeSheet() { $$('.scrim, .sheet').forEach((e) => e.remove()); }
+  function confirmBox(title, text, okLabel) {
+    return new Promise((res) => {
+      const prev = $('.sheet') ? $('.sheet').innerHTML : null;
+      const d = document.createElement('div'); d.className = 'scrim'; d.style.zIndex = 45;
+      const s = document.createElement('div'); s.className = 'sheet'; s.style.zIndex = 46;
+      s.innerHTML = `<div class="grab"></div><h3>${esc(title)}</h3><p class="muted">${esc(text)}</p><div class="row"><button class="btn" data-a="0" style="flex:1">Cancel</button><button class="btn ${/delete/i.test(okLabel) ? 'danger' : 'primary'}" data-a="1" style="flex:1">${esc(okLabel)}</button></div>`;
+      const done = (v) => { d.remove(); s.remove(); res(v); };
+      d.onclick = () => done(false); s.querySelectorAll('button').forEach((b) => b.onclick = () => done(b.dataset.a === '1'));
+      document.body.append(d, s); void prev;
+    });
+  }
+  function askText(title, placeholder, secret = false, mode = 'text') {
+    return new Promise((res) => {
+      const d = document.createElement('div'); d.className = 'scrim'; d.style.zIndex = 55;
+      const s = document.createElement('div'); s.className = 'sheet'; s.style.zIndex = 56;
+      s.innerHTML = `<div class="grab"></div><h3>${esc(title)}</h3><input type="${secret ? 'password' : 'text'}" inputmode="${mode}" placeholder="${esc(placeholder)}" style="margin-bottom:12px"><div class="row"><button class="btn" data-a="0" style="flex:1">Cancel</button><button class="btn primary" data-a="1" style="flex:1">OK</button></div>`;
+      const inp = s.querySelector('input');
+      const done = (v) => { d.remove(); s.remove(); res(v); };
+      d.onclick = () => done(null);
+      s.querySelectorAll('button').forEach((b) => b.onclick = () => done(b.dataset.a === '1' ? inp.value : null));
+      inp.onkeydown = (e) => { if (e.key === 'Enter') done(inp.value); };
+      document.body.append(d, s); setTimeout(() => inp.focus(), 50);
+    });
+  }
+  let toastTimer;
+  function toast(text, ok = false) {
+    $$('.toast').forEach((t) => t.remove()); clearTimeout(toastTimer);
+    const t = document.createElement('div'); t.className = 'toast'; t.setAttribute('role', 'status');
+    t.innerHTML = (ok ? '<svg class="tick" viewBox="0 0 24 24" fill="none" stroke="#46c97c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5 5L20 6.5"/></svg>' : '') + `<span>${esc(text)}</span>`;
+    document.body.appendChild(t); toastTimer = setTimeout(() => t.remove(), 3800);
+  }
+
+  /* ================= Start ================= */
+  async function start() {
+    buildKeypad();
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
+    try { META = await DB.get('meta', 'main'); } catch { META = null; }
+    if (META) showLock('unlock', 'Spending Tracker', 'Enter your PIN');
+    else showLock('create', 'Welcome', 'Choose a PIN of at least 6 digits. You will need it every time you open the tracker.');
+  }
+  if (location.hostname === 'localhost') window.__tracker = { get S() { return S; }, readFiles, computeBalance };
+  start();
+})();
