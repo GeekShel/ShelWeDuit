@@ -399,7 +399,8 @@
     while ((m = MONEY_G.exec(text))) {
       const neg = /-|\(/.test(m[1]) || m[2] === '-' || m[4] === '-' || /^dr$/i.test(m[5] || '');
       const pos = m[2] === '+' || m[4] === '+' || /^cr$/i.test(m[5] || '');
-      out.push({ value: parseFloat(m[3].replace(/,/g, '')), sign: neg ? '-' : pos ? '+' : '', index: m.index, len: m[0].length });
+      const lead = m[0].match(/^\s*/)[0].length;
+      out.push({ value: parseFloat(m[3].replace(/,/g, '')), sign: neg ? '-' : pos ? '+' : '', index: m.index + lead, len: m[0].length - lead });
     }
     return out;
   }
@@ -436,7 +437,7 @@
     // Debit / credit / balance column positions from a header row.
     let colOut = null, colIn = null, colBal = null;
     for (const { r } of texts) {
-      const find = (re) => { const it = r.items.find((i) => re.test(i.str)); return it ? it.x + (it.w || 0) / 2 : null; };
+      const find = (re) => { const it = r.items.find((i) => re.test(i.str)); return it ? it.x + (it.w || 0) : null; }; // right edges: figures line up on the right
       const o = find(/^\s*(Debit|Withdrawals?|Pengeluaran|Keluar|Money out)\b/i), n = find(/^\s*(Credit|Kredit|Deposits?|Simpanan|Masuk|Money in)\b/i);
       if (o != null && n != null) { colOut = o; colIn = n; colBal = find(/^\s*(Balance|Baki)\b/i); break; }
     }
@@ -491,7 +492,7 @@
       let colDir = null;
       if (colOut != null && colIn != null) {
         const xOf = (m) => { // approximate x from the item holding this text
-          let acc = 0; for (const it of r.items) { const s = it.str; const at = text.indexOf(s, acc); if (at >= 0 && at <= m.index && m.index < at + s.length + 2) return it.x + (it.w || 0) / 2; if (at >= 0) acc = at; }
+          let acc = 0; for (const it of r.items) { const s = it.str.trim(); if (!s) continue; const at = text.indexOf(s, acc); if (at >= 0 && at <= m.index && m.index < at + s.length) return it.x + (it.w || 0); if (at >= 0) acc = at; }
           return null; };
         const x = xOf(amount);
         if (x != null) colDir = Math.abs(x - colOut) < Math.abs(x - colIn) ? 'out' : 'in';
@@ -510,7 +511,7 @@
       }
       if (!dir && t.sign) dir = t.sign === '-' ? 'out' : 'in';
       if (!dir && t.colDir) dir = t.colDir;
-      if (!dir) dir = /\b(CR|CREDIT|DEPOSIT|RECEIVE|RECEIVED|INWARD|SALARY|REFUND|INTEREST|PROFIT|DIVIDEND|FROM)\b/i.test(t.code) && !/\bDR\b/i.test(t.code) ? 'in' : 'out';
+      if (!dir) dir = /\b(CR|CREDIT|DEPOSIT|RECEIVE|RECEIVED|INWARD|SALARY|REFUND|INTEREST|PROFIT|DIVIDEND|FROM|IN)\b/i.test(t.code) && !/\bDR\b/i.test(t.code) ? 'in' : 'out';
       t.dir = dir;
       if (t.balance != null) bal = t.balance;
       else if (bal != null) bal = bal + (dir === 'in' ? t.amount : -t.amount);
@@ -532,6 +533,210 @@
     });
     const dates = out.map((t) => t.date).sort();
     return { txns: out, period: dates.length ? { from: dates[0], to: dates[dates.length - 1] } : null, opening, closing };
+  }
+
+  /* ---------------- Layouts you teach the app ---------------- */
+  // A layout says where things are, as fractions of the page width (0 = left edge, 1 = right edge):
+  // { bands: { date, desc, amount, out, in, bal: [from, to] }, top, bottom, dateMode, moneyIn }
+  function refDateFromTexts(texts) {
+    let ref = null;
+    for (const t of texts) {
+      const all = t.match(/\b(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})\b|\b(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})\b|\b([A-Za-z]{3,9})\s+(\d{4})\b/g) || [];
+      for (const s of all) {
+        let y, mo, d = 28; let m;
+        if ((m = s.match(/(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})/))) { d = +m[1]; mo = +m[2]; y = +m[3]; }
+        else if ((m = s.match(/(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})/))) { d = +m[1]; mo = monthIndex(m[2]) + 1; y = +m[3]; }
+        else if ((m = s.match(/([A-Za-z]{3,9})\s+(\d{4})/))) { mo = monthIndex(m[1]) + 1; y = +m[2]; }
+        if (!mo || mo > 12 || d > 31) continue; if (y < 100) y += 2000; if (y < 2000 || y > 2100) continue;
+        const v = iso(y, mo, Math.min(d, 28)); if (!ref || v > ref) ref = v;
+      }
+    }
+    return ref;
+  }
+  function parseAnyDate(text, ref, today) {
+    if (!text) return null;
+    if (today && /\bToday\b|\bHari ini\b/i.test(text)) return today;
+    if (today && /\bYesterday\b|\bSemalam\b/i.test(text)) { const [y, m, d] = today.split('-').map(Number); const t = new Date(y, m - 1, d - 1); return iso(t.getFullYear(), t.getMonth() + 1, t.getDate()); }
+    const full = findDate(text); if (full) return full.iso;
+    const refY = ref ? +ref.slice(0, 4) : (today ? +today.slice(0, 4) : new Date().getFullYear());
+    const refM = ref ? +ref.slice(5, 7) : (today ? +today.slice(5, 7) : 12);
+    let m = text.match(/\b(\d{1,2})[/\-.](\d{1,2})\b(?![/\-.]\d)/);
+    if (m && +m[1] <= 31 && +m[2] >= 1 && +m[2] <= 12) return iso(+m[2] > refM ? refY - 1 : refY, +m[2], +m[1]);
+    m = text.match(/\b(\d{1,2})\s+([A-Za-z]{3,9})\b/);
+    if (m) { const mo = monthIndex(m[2]) + 1; if (mo && +m[1] <= 31) return iso(mo > refM ? refY - 1 : refY, mo, +m[1]); }
+    return null;
+  }
+  const MONEY_WORD = /^[(\-+]?(RM|MYR)?[-+]?\d{1,3}(,\d{3})*[.,]\d{2}[-+]?\)?$|^[(\-+]?(RM|MYR)?[-+]?\d+[.,]\d{2}[-+]?\)?$/i;
+
+  // doc: { pages: [{ width, height, words: [{ text, bbox:{x0,y0,x1,y1}, colour? }] }] }
+  function parseWithProfile(doc, prof, opts = {}) {
+    const B = (prof && prof.bands) || {};
+    const has = (k) => Array.isArray(B[k]);
+    const mode = prof.dateMode && prof.dateMode !== 'auto' ? prof.dateMode : (has('date') ? 'column' : 'heading');
+    const ref = refDateFromTexts(doc.pages.map((p) => p.words.map((w) => w.text).join(' ')));
+    const txns = []; let cur = null; let pre = []; let date = opts.carryDate || null;
+    const leftEdge = Math.min(...['amount', 'out', 'in', 'bal'].filter(has).map((k) => B[k][0]), 1);
+    for (const page of doc.pages) {
+      const top = (prof.top || 0) * page.height, bot = page.height * (1 - (prof.bottom || 0));
+      const words = page.words.filter((w) => { const cy = (w.bbox.y0 + w.bbox.y1) / 2; return cy >= top && cy <= bot && w.text && w.text.trim(); });
+      const cx = (w) => ((w.bbox.x0 + w.bbox.x1) / 2) / page.width;
+      for (const row of groupRows(words)) {
+        const text = row.text.trim(); if (!text) continue;
+        const inB = (k) => (has(k) ? row.words.filter((w) => cx(w) >= B[k][0] && cx(w) <= B[k][1]) : []);
+        const txt = (ws) => ws.map((w) => w.text).join(' ').replace(/\s+/g, ' ').trim();
+        const money = (k) => {
+          const ws = inB(k); if (!ws.length) return null;
+          const m = moneyIn(fixDigits(txt(ws).replace(/\b(MYR|RM)\b/gi, ' '))); if (!m.length) return null;
+          const f = m[m.length - 1]; const cw = ws.find((w) => /\d/.test(w.text));
+          return { ...f, colour: cw && cw.colour };
+        };
+        if (OPENING.test(text) || CLOSING.test(text) || SHOT_OPEN.test(text)) { cur = null; pre = []; continue; }
+        if (moneyIn(text.replace(/\b(MYR|RM)\b/gi, ' ')).length >= 4) { cur = null; pre = []; continue; } // a totals line
+        const amt = money('amount'), out = money('out'), inn = money('in'), bal = money('bal');
+        const descWords = has('desc') ? inB('desc') : row.words.filter((w) => cx(w) < leftEdge && !(has('date') && cx(w) >= B.date[0] && cx(w) <= B.date[1]));
+        const descText = txt(descWords);
+        if (!(amt || out || inn)) {
+          const dt = parseAnyDate(has('date') && mode === 'column' ? txt(inB('date')) : text, ref, opts.today);
+          const onlyDate = dt && text.replace(/[\d/\-.,:]|\b(AM|PM|Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\b/gi, '').replace(/\b[A-Za-z]{3,9}\b/, '').trim().length < 6;
+          if (dt && onlyDate && mode !== 'column') {
+            if (mode === 'below') { const t = [...txns].reverse().find((q) => !q.date); if (t) t.date = dt; }
+            else { date = dt; cur = null; pre = []; }
+            continue;
+          }
+          if (TIME_ONLY.test(descText)) continue;
+          if (cur) { if (descText && cur.details.length < 6) cur.details.push(descText); }
+          else if (descText && pre.length < 6) pre.push(descText);
+          if (mode === 'below' && dt && cur && !cur.date) cur.date = dt;
+          continue;
+        }
+        let value, dir = 'out', sure = false;
+        if (out || inn) { value = (out || inn).value; dir = out ? 'out' : 'in'; sure = true; }
+        else {
+          value = amt.value;
+          const mi = prof.moneyIn || 'auto';
+          if ((mi === 'sign' || mi === 'crdr' || mi === 'auto') && amt.sign) { dir = amt.sign === '-' ? 'out' : 'in'; sure = true; }
+          else if ((mi === 'colour' || mi === 'auto') && (amt.colour === 'red' || amt.colour === 'green')) { dir = amt.colour === 'red' ? 'out' : 'in'; sure = true; }
+          else if (mi === 'crdr') { dir = 'out'; sure = true; } // no CR means money out
+        }
+        let d = null;
+        if (mode === 'column') d = parseAnyDate(txt(inB('date')), ref, opts.today) || date;
+        else if (mode === 'heading') d = parseAnyDate(row.words.slice(0, 3).map((w) => w.text).join(' ').match(/^\d{1,2}[\s/\-.]/) ? row.words.slice(0, 3).map((w) => w.text).join(' ') : '', ref, opts.today) || date;
+        const title = descText || pre[0] || '';
+        cur = { date: d, title, details: descText ? pre.slice() : pre.slice(1), amount: value, dir, dirSure: sure,
+          balance: bal ? (bal.sign === '-' ? -bal.value : bal.value) : null, y: row.y0 };
+        if (mode === 'column' && d) date = d;
+        pre = [];
+        txns.push(cur);
+      }
+    }
+    settleDirections(txns);
+    const out = txns
+      .map((t) => (t.date ? t : { ...t, date: opts.carryDate || date, dateCheck: true }))
+      .filter((t) => t.date && t.amount > 0)
+      .map((t) => ({ date: t.date, desc: tidy(t.title) || tidy(t.details[0]) || 'Unknown', detail: t.details.map(tidy).filter(Boolean).join(' · '),
+        amount: round2(t.amount), dir: t.dir, balance: t.balance == null ? null : round2(t.balance), dateCheck: !!t.dateCheck, y: t.y }));
+    return { txns: out, lastDate: out.length ? (mode === 'below' ? out[out.length - 1].date : date || out[out.length - 1].date) : (date || opts.carryDate || null) };
+  }
+
+  // Balances settle the direction of any entry we weren't sure about (works for newest-first or oldest-first lists).
+  function settleDirections(txns) {
+    const fits = (newer, older, dir) => Math.abs(older.balance + (dir === 'in' ? newer.amount : -newer.amount) - newer.balance) < 0.006;
+    let descOk = 0, ascOk = 0;
+    for (let i = 0; i + 1 < txns.length; i++) {
+      const a = txns[i], b = txns[i + 1]; if (a.balance == null || b.balance == null) continue;
+      if (fits(a, b, 'in') || fits(a, b, 'out')) descOk++;
+      if (fits(b, a, 'in') || fits(b, a, 'out')) ascOk++;
+    }
+    if (!descOk && !ascOk) return;
+    const newestFirst = descOk >= ascOk;
+    for (let i = 0; i < txns.length; i++) {
+      const t = txns[i]; if (t.dirSure || t.balance == null) continue;
+      const older = newestFirst ? txns[i + 1] : txns[i - 1];
+      if (older && older.balance != null) { if (fits(t, older, 'in')) t.dir = 'in'; else if (fits(t, older, 'out')) t.dir = 'out'; }
+    }
+  }
+
+  // How good a reading looks: more entries, balances that follow on, and dates found.
+  function scoreReading(txns) {
+    if (!txns || !txns.length) return -1;
+    let ok = 0;
+    for (let i = 0; i + 1 < txns.length; i++) {
+      const a = txns[i], b = txns[i + 1]; if (a.balance == null || b.balance == null) continue;
+      const e = (t) => (t.dir === 'in' ? t.amount : -t.amount);
+      if (Math.abs(b.balance + e(a) - a.balance) < 0.006 || Math.abs(a.balance + e(b) - b.balance) < 0.006) ok++;
+    }
+    return txns.length + ok * 2 - txns.filter((t) => t.dateCheck).length * 2 - txns.filter((t) => !t.desc || t.desc === 'Unknown').length;
+  }
+
+  // Suggested starting areas for a sample, from where money, dates and column headings sit on the page.
+  function suggestProfile(doc, kind) {
+    const r = (v) => Math.round(Math.max(0, Math.min(1, v)) * 1000) / 1000;
+    const isMoney = (t) => MONEY_WORD.test(fixDigits(t.replace(/^[(\-+]?(RM|MYR)/i, '')));
+    let hdr = null; const amt = [], bal = [], dates = [], allMoney = []; let left = 1; let firstRowY = null, pageH = 1;
+    for (const page of doc.pages) {
+      const rows = groupRows(page.words.filter((w) => w.text && w.text.trim()));
+      for (const row of rows) {
+        const ws = row.words; const fx = (w) => w.bbox.x0 / page.width, cx = (w) => (w.bbox.x0 + w.bbox.x1) / 2 / page.width;
+        if (!hdr) {
+          const o = ws.find((w) => /^(Debit|Withdrawals?|Pengeluaran|Keluar)$/i.test(w.text)), n = ws.find((w) => /^(Credit|Kredit|Deposits?|Simpanan|Masuk)$/i.test(w.text));
+          if (o && n && !ws.some((w) => isMoney(w.text))) { const b = ws.find((w) => /^(Balance|Baki)$/i.test(w.text)); hdr = { out: cx(o), in: cx(n), bal: b ? cx(b) : null, y: row.y1 / page.height }; continue; }
+        }
+        const money = ws.map((w, i) => ({ w, i })).filter(({ w }) => isMoney(w.text) && fx(w) > 0.25);
+        if (!money.length || money.length > 3) continue; // rows with many figures are totals
+        if (firstRowY == null) { firstRowY = row.y0; pageH = page.height; }
+        // include a "-", "MYR" or "RM" written just before the figure
+        const span = ({ w, i }) => { let x0 = fx(w); for (let j = i - 1; j >= Math.max(0, i - 2); j--) { const t = ws[j].text; if (/^([+\-–~]|MYR|RM|[+\-]MYR|[+\-]RM)$/i.test(t) && x0 - fx(ws[j]) < 0.1) x0 = fx(ws[j]); else break; } return { x0, x1: w.bbox.x1 / page.width }; };
+        if (money.length >= 2) { amt.push(span(money[money.length - 2])); bal.push(span(money[money.length - 1])); } else amt.push(span(money[0]));
+        const d = ws[0];
+        if (d && /^\d{1,2}[/\-.]\d{1,2}([/\-.]\d{2,4})?$/.test(d.text)) dates.push({ x0: fx(d), x1: d.bbox.x1 / page.width });
+        else if (d && /^\d{1,2}$/.test(d.text) && ws[1] && monthIndex(ws[1].text) >= 0) {
+          const last = ws[2] && /^\d{2,4}$/.test(ws[2].text) ? ws[2] : ws[1];
+          dates.push({ x0: fx(d), x1: last.bbox.x1 / page.width });
+        }
+        allMoney.push(...money.map((m) => span(m)));
+        for (const w of ws) if (/[A-Za-z]{2}/.test(w.text) && !isMoney(w.text)) left = Math.min(left, fx(w));
+      }
+    }
+    const bands = {};
+    const ext = (arr) => [Math.min(...arr.map((p) => p.x0)) - 0.015, Math.max(...arr.map((p) => p.x1)) + 0.015];
+    // Group the figures into columns by where they sit.
+    const clusters = [];
+    for (const m of [...allMoney].sort((a, b) => a.x1 - b.x1)) {
+      const c = clusters[clusters.length - 1];
+      if (c && m.x1 - c.x1 < 0.045) { c.x0 = Math.min(c.x0, m.x0); c.x1 = Math.max(c.x1, m.x1); c.n++; } else clusters.push({ x0: m.x0, x1: m.x1, n: 1 });
+    }
+    const bigCols = clusters.filter((c) => c.n >= 3);
+    if (hdr && hdr.in != null && hdr.out != null && bigCols.length >= 3) {
+      // Debit / credit / balance columns: label the figure columns in order, edges halfway between them.
+      const order = [['out', hdr.out], ['in', hdr.in], ['bal', hdr.bal != null ? hdr.bal : 2]].sort((a, b) => a[1] - b[1]).map((x) => x[0]);
+      const cs = bigCols.slice(-3);
+      cs.forEach((c, i) => {
+        const lo = i ? (cs[i - 1].x1 + c.x0) / 2 : c.x0 - 0.04; const hi = i < 2 ? (c.x1 + cs[i + 1].x0) / 2 : Math.min(1, c.x1 + 0.03);
+        bands[order[i]] = [r(lo), r(hi)];
+      });
+    } else if (hdr && hdr.in != null && hdr.out != null && bigCols.length < 2) {
+      const cols = [['out', hdr.out], ['in', hdr.in], ...(hdr.bal != null ? [['bal', hdr.bal]] : [])].sort((a, b) => a[1] - b[1]);
+      cols.forEach(([k, c], i) => {
+        const lo = i ? (cols[i - 1][1] + c) / 2 : c - Math.max(0.06, (cols[1][1] - c) / 2) - 0.03;
+        const hi = i < cols.length - 1 ? (c + cols[i + 1][1]) / 2 : Math.min(1, c + 0.12);
+        bands[k] = [r(lo), r(hi)];
+      });
+    } else {
+      // Only call it a balance column when most entries have a second figure.
+      if (amt.length) bands.amount = ext(amt).map(r);
+      if (bal.length >= Math.max(2, amt.length * 0.5)) {
+        const realAmt = amt.filter((a) => !bal.some((b) => Math.abs(b.x0 - a.x0) < 0.01));
+        bands.bal = ext(bal).map(r);
+        if (realAmt.length) bands.amount = ext(realAmt).map(r);
+        if (bands.amount[1] > bands.bal[0]) bands.amount[1] = r(bands.bal[0] - 0.005);
+      }
+    }
+    const firstMoney = Math.min(...Object.values(bands).map((b) => b[0]), 0.95);
+    if (dates.length >= 2) bands.date = ext(dates).map(r);
+    const descFrom = bands.date ? bands.date[1] + 0.005 : Math.max(0, left - 0.015);
+    bands.desc = [r(descFrom), r(Math.max(descFrom + 0.1, firstMoney - 0.01))];
+    const top = hdr ? r(hdr.y + 0.002) : kind === 'pdf' ? 0 : r(Math.max(0, (firstRowY || 0) / pageH - 0.08));
+    return { bands, top: Math.min(top, 0.4), bottom: 0, dateMode: bands.date ? 'column' : 'auto', moneyIn: bands.in ? 'columns' : 'auto' };
   }
 
   // Use the RHB reader when it fits the document, otherwise the general one. Prefer whichever balances.
@@ -705,7 +910,7 @@
     return 'other';
   }
 
-  const api = { parseStatementGeneric, parseStatementAuto, groupRows, parseScreenshot, parseScreenshotEx, balanceBreaks, parseStatement, pdfItemsToRows, findDuplicates, guessCategory, normKey,
+  const api = { parseWithProfile, suggestProfile, scoreReading, parseAnyDate, refDateFromTexts, parseStatementGeneric, parseStatementAuto, groupRows, parseScreenshot, parseScreenshotEx, balanceBreaks, parseStatement, pdfItemsToRows, findDuplicates, guessCategory, normKey,
     DEFAULT_CATEGORIES, OLD_COLOURS, monthIndex, findDate, round2 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Parsers = api;

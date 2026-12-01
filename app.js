@@ -103,7 +103,8 @@
     return {
       version: 1,
       settings: { warnLimit: 0, critLimit: 0, periodMode: 'month', payDay: 0, autoLockMin: 2, backupDays: 7, lastBackup: 0, lastAccount: 'main', createdAt: Date.now() },
-      accounts: [{ id: 'main', name: 'Main account', start: null }],
+      accounts: [{ id: 'main', name: 'Main account', bank: '', start: null }],
+      layouts: {},
       categories: P.DEFAULT_CATEGORIES.map((c) => ({ ...c, counts: c.id !== 'income' })),
       rules: {},
       txns: [],
@@ -216,6 +217,7 @@
       delete S.settings.startBalance;
     }
     for (const t of S.txns) if (!t.accountId) t.accountId = S.accounts[0].id;
+    if (!S.layouts) S.layouts = {};
     for (const c of P.DEFAULT_CATEGORIES) {
       const have = S.categories.find((x) => x.id === c.id);
       if (!have) S.categories.splice(Math.max(0, S.categories.length - 1), 0, { ...c, counts: c.id !== 'income' });
@@ -634,39 +636,77 @@
     busy = true;
     ui.review = { reading: { i: 0, n: files.length, pct: 0, msg: '' } };
     if (ui.tab !== 'upload') go('upload'); else renderReading();
-    const items = []; const sources = []; const problems = [];
+    const sources = []; const problems = [];
     // Screenshots are usually named by the time they were taken, so this keeps them in scrolling order.
     files = [...files].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-    let carryDate = null; let order = 0;
     for (let fi = 0; fi < files.length; fi++) {
       const f = files[fi];
       setReading({ i: fi + 1, pct: (fi / files.length) * 100, msg: f.name });
       try {
         const isPdf = f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
         const res = isPdf ? await readPdf(f, (p, msg) => setReading({ pct: ((fi + p) / files.length) * 100, msg }))
-          : await readImage(f, (p, msg) => setReading({ pct: ((fi + p) / files.length) * 100, msg }), carryDate);
-        if (!isPdf) carryDate = res.lastDate || carryDate;
-        sources.push({ fileKey: fi, file: f, kind: isPdf ? 'pdf' : 'screenshot', count: res.txns.length, period: res.period, thumb: res.thumb });
-        if (!res.txns.length) problems.push(`${f.name}: no transactions found`);
-        res.txns.forEach((t, i) => items.push({ ...t, key: `${fi}:${i}`, fileKey: fi, seq: isPdf ? i : 1e6 - order++,
-          category: P.guessCategory(t, S.rules), guess: P.guessCategory(t, S.rules), include: !t.amountCheck, userSet: !!t.amountCheck }));
+          : await readImage(f, (p, msg) => setReading({ pct: ((fi + p) / files.length) * 100, msg }), null);
+        sources.push({ fileKey: fi, file: f, kind: isPdf ? 'pdf' : 'screenshot', raw: res.raw, thumb: res.thumb, layout: 'auto' });
       } catch (e) {
         console.error(e);
         problems.push(`${f.name}: ${e.message || 'could not be read'}`);
-        sources.push({ fileKey: fi, file: f, kind: 'screenshot', count: 0, error: true });
+        sources.push({ fileKey: fi, file: f, kind: 'screenshot', error: true });
       }
     }
     const account = S.accounts.find((a) => a.id === S.settings.lastAccount) ? S.settings.lastAccount : S.accounts[0].id;
-    applyDups(items, account);
-    // Where screenshots show balances, check each one follows from the one before it.
-    const shotRun = items.filter((i) => !i.dup && sources[i.fileKey].kind === 'screenshot').sort((a, b) => -order2(a, b));
-    const breaks = P.balanceBreaks(shotRun);
-    for (const b of breaks) { shotRun[b].balanceWarn = true; shotRun[b + 1].balanceWarn = true; }
-    const withBal = shotRun.filter((i) => i.balance != null).length;
-    ui.review = { items, sources, problems, keepFiles: true, account, balanceOk: withBal >= 2 && !breaks.length, balanceChecked: withBal, breaks: breaks.length };
+    ui.review = { sources, baseProblems: problems, keepFiles: true, account };
+    buildItems(ui.review);
     busy = false; lastActive = Date.now();
     if (ui.tab === 'upload') renderReview();
     else toast('Your files are read and ready to review.');
+  }
+
+  /* Layouts taught for each bank: "<bank>|app", "<bank>|web", "<bank>|pdf" */
+  const layoutKey = (acc, type) => `${acc.bank || 'acct-' + acc.id}|${type}`;
+  const getLayout = (acc, type) => (S.layouts || {})[layoutKey(acc, type)] || null;
+  const TYPE_NAMES = { app: 'Bank app screenshots', web: 'Online banking screenshots', pdf: 'PDF statements' };
+
+  // Read one file with the standard reader and any layouts taught for this bank, keeping the best result.
+  function parseSource(src, accId, carry) {
+    const acc = acctOf(accId); const opts = { carryDate: carry, today: todayISO() };
+    const want = src.layout || 'auto';
+    const cands = [];
+    if (src.kind === 'pdf') {
+      if (want === 'auto' || want === 'std') cands.push({ used: 'std', r: P.parseStatementAuto(src.raw.rows) });
+      const prof = getLayout(acc, 'pdf');
+      if (prof && (want === 'auto' || want === 'pdf')) cands.push({ used: 'pdf', r: P.parseWithProfile(src.raw, prof, opts), taught: true });
+    } else {
+      if (want === 'auto' || want === 'std') cands.push({ used: 'std', r: P.parseScreenshotEx(src.raw.pages[0], opts) });
+      for (const type of ['app', 'web']) {
+        const prof = getLayout(acc, type);
+        if (prof && (want === 'auto' || want === type)) cands.push({ used: type, r: P.parseWithProfile(src.raw, prof, opts), taught: true });
+      }
+    }
+    if (!cands.length) cands.push({ used: 'std', r: src.kind === 'pdf' ? P.parseStatementAuto(src.raw.rows) : P.parseScreenshotEx(src.raw.pages[0], opts) });
+    // A layout you taught wins unless it clearly reads worse.
+    const best = cands.reduce((a, b) => ((P.scoreReading(b.r.txns) + (b.taught ? 1.5 : 0)) > (P.scoreReading(a.r.txns) + (a.taught ? 1.5 : 0)) ? b : a));
+    return { txns: best.r.txns, lastDate: best.r.lastDate, used: best.used };
+  }
+
+  function buildItems(R) {
+    const items = []; let carry = null; let order = 0;
+    R.problems = [...(R.baseProblems || [])];
+    for (const src of R.sources) {
+      if (src.error) continue;
+      const res = parseSource(src, R.account, carry);
+      src.used = res.used; src.count = res.txns.length;
+      if (src.kind === 'screenshot') carry = res.lastDate || carry;
+      if (!res.txns.length) R.problems.push(`${src.file.name}: no transactions found. You can teach the app this layout.`);
+      res.txns.forEach((t, i) => items.push({ ...t, key: `${src.fileKey}:${i}`, fileKey: src.fileKey, seq: src.kind === 'pdf' ? i : 1e6 - order++,
+        category: P.guessCategory(t, S.rules), guess: P.guessCategory(t, S.rules), include: !t.amountCheck, userSet: !!t.amountCheck }));
+    }
+    applyDups(items, R.account);
+    // Where screenshots show balances, check each one follows from the one before it.
+    const shotRun = items.filter((i) => !i.dup && R.sources[i.fileKey].kind === 'screenshot').sort((a, b) => -order2(a, b));
+    const breaks = P.balanceBreaks(shotRun);
+    for (const b of breaks) { shotRun[b].balanceWarn = true; shotRun[b + 1].balanceWarn = true; }
+    const withBal = shotRun.filter((i) => i.balance != null).length;
+    Object.assign(R, { items, balanceOk: withBal >= 2 && !breaks.length, balanceChecked: withBal, breaks: breaks.length });
   }
 
   // Repeats are only checked against the same account.
@@ -676,6 +716,13 @@
       it.dup = dups.get(it.key) || null;
       if (!it.userSet) it.include = !it.dup;
     }
+  }
+  function layoutOptions(s) {
+    const acc = acctOf(ui.review.account);
+    const opts = [['auto', 'Best match'], ['std', 'Standard reading']];
+    if (s.kind === 'pdf') { if (getLayout(acc, 'pdf')) opts.push(['pdf', 'Your statement layout']); }
+    else { if (getLayout(acc, 'app')) opts.push(['app', 'Your app layout']); if (getLayout(acc, 'web')) opts.push(['web', 'Your online banking layout']); }
+    return opts.map(([v, l]) => `<option value="${v}" ${s.layout === v ? 'selected' : ''}>${l}</option>`).join('');
   }
   function renderReview() {
     const R = ui.review; const v = $('#view-upload');
@@ -690,6 +737,11 @@
         ${R.breaks ? `<div class="banner warn" style="margin:10px 0 0">⚠️ <div>${R.breaks} place${R.breaks === 1 ? '' : 's'} where the balance doesn't add up. Check the entries marked below.</div></div>` : ''}
         ${R.problems.length ? `<div class="banner warn" style="margin:10px 0 0">⚠️ <div>${R.problems.map(esc).join('<br>')}</div></div>` : ''}
         <label class="field" style="margin:12px 0 4px"><span>Which account are these from?</span><select id="rvAcct">${S.accounts.map((a) => `<option value="${a.id}" ${a.id === R.account ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}<option value="__new">＋ Add another account…</option></select></label>
+        <details class="files-box"><summary class="small">Files and layouts (${R.sources.length}) · not read right? Teach the layout</summary>
+          ${R.sources.map((s) => `<div class="file-row" data-key="${s.fileKey}"><div class="grow"><div class="small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.file.name)}</div>
+            <div class="tiny">${s.error ? 'Could not be read' : `${s.count} found · read with ${s.used === 'std' ? 'standard reading' : 'your ' + TYPE_NAMES[s.used].toLowerCase().replace(/s$/, '') + ' layout'}`}</div></div>
+            ${s.error ? '' : `<select data-f="layout">${layoutOptions(s)}</select><button class="link" data-f="teach">Teach</button>`}</div>`).join('')}
+        </details>
         <label class="row small" style="margin-top:10px"><input type="checkbox" id="keepFiles" ${R.keepFiles ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--navy)"> Keep a copy of the files in the tracker</label>
       </div>
       ${R.items.map((it, idx) => `
@@ -717,6 +769,11 @@
       <div class="sticky-actions"><button class="btn" id="rvCancel">Cancel</button><button class="btn primary" id="rvSave">Save ${sel}</button></div>`;
 
     $('#keepFiles').onchange = (e) => { R.keepFiles = e.target.checked; };
+    $$('.file-row', v).forEach((row) => {
+      const src = R.sources.find((s) => String(s.fileKey) === row.dataset.key);
+      const sel = row.querySelector('[data-f=layout]'); if (sel) sel.onchange = () => { src.layout = sel.value; buildItems(R); renderReview(); };
+      const t = row.querySelector('[data-f=teach]'); if (t) t.onclick = () => openTrainer({ accId: R.account, type: src.kind === 'pdf' ? 'pdf' : (src.used === 'web' ? 'web' : src.used === 'app' ? 'app' : null), src });
+    });
     $('#rvAcct').onchange = async (e) => {
       let id = e.target.value;
       if (id === '__new') {
@@ -724,7 +781,7 @@
         if (!name) { e.target.value = R.account; return; }
         id = 'a' + uid().slice(0, 8); S.accounts.push({ id, name: name.trim(), start: null }); await saveState();
       }
-      R.account = id; applyDups(R.items, id); renderReview();
+      R.account = id; buildItems(R); renderReview();
     };
     $$('.rv', v).forEach((card) => {
       const it = R.items[+card.dataset.idx];
@@ -814,14 +871,25 @@
       if (pw == null) task.destroy(); else cb(pw);
     };
     const doc = await task.promise;
-    const items = [];
+    const items = []; const pages = [];
     for (let p = 1; p <= doc.numPages; p++) {
       progress((p - 1) / doc.numPages, `Page ${p} of ${doc.numPages}`);
       const page = await doc.getPage(p);
+      const vp = page.getViewport({ scale: 1 });
       const tc = await page.getTextContent();
-      for (const it of tc.items) if (it.str) items.push({ str: it.str, x: it.transform[4], y: it.transform[5], w: it.width, page: p });
+      const words = [];
+      for (const it of tc.items) {
+        if (!it.str) continue;
+        items.push({ str: it.str, x: it.transform[4], y: it.transform[5], w: it.width, page: p });
+        // split into words with estimated positions, so a layout can tell columns apart
+        const h = it.height || Math.abs(it.transform[3]) || 8; const cw = it.width / Math.max(1, it.str.length);
+        let x = it.transform[4]; const y1 = vp.height - it.transform[5]; const y0 = y1 - h;
+        for (const part of it.str.split(/(\s+)/)) { if (part.trim()) words.push({ text: part, bbox: { x0: x, x1: x + part.length * cw, y0, y1 } }); x += part.length * cw; }
+      }
+      pages.push({ width: vp.width, height: vp.height, words });
     }
-    const res = P.parseStatementAuto(P.pdfItemsToRows(items));
+    const rows = P.pdfItemsToRows(items);
+    const res = P.parseStatementAuto(rows);
     if (!res.txns.length && items.length < 20) throw new Error('this PDF has no readable text (it may be a scanned image)');
     let thumb = null;
     try {
@@ -830,7 +898,7 @@
       await page.render({ canvasContext: c.getContext('2d'), viewport: v2 }).promise;
       thumb = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.7));
     } catch { /* thumbnail is optional */ }
-    return { txns: res.txns, period: res.period, thumb };
+    return { txns: res.txns, period: res.period, thumb, raw: { kind: 'pdf', rows, pages } };
   }
 
   /* ----- Reading screenshots (OCR) ----- */
@@ -931,7 +999,183 @@
     ocrLog = null;
     bmp.close && bmp.close();
     const { txns, lastDate } = P.parseScreenshotEx({ width: W, height: H, words }, { carryDate });
-    return { txns, thumb, lastDate };
+    return { txns, thumb, lastDate, raw: { kind: 'image', pages: [{ width: W, height: H, words }] } };
+  }
+
+  /* ================= Teach a layout ================= */
+  const FIELDS = {
+    date: { name: 'Date', c: '#f59e0b' }, desc: { name: 'Description', c: '#3b82f6' }, amount: { name: 'Amount', c: '#ef4444' },
+    out: { name: 'Money out', c: '#e11d48' }, in: { name: 'Money in', c: '#16a34a' }, bal: { name: 'Balance', c: '#8b5cf6' },
+  };
+  const BANKS = ['RHB', 'Maybank', 'CIMB', 'Public Bank', 'Hong Leong', 'AmBank', 'Bank Islam', 'Bank Rakyat', 'BSN', 'Alliance Bank', 'Affin Bank',
+    'OCBC', 'UOB', 'HSBC', 'Standard Chartered', 'Agrobank', 'MBSB', 'GXBank', 'AEON Bank', 'Ryt Bank', 'Boost Bank', 'Other'];
+
+  function openLayouts(accId) {
+    const acc = acctOf(accId);
+    openSheet(`<h3>Layouts for ${esc(acc.name)}</h3>
+      <p class="small muted">The app reads ${acc.bank ? esc(acc.bank) : 'this bank'} automatically. If something isn't read right, teach it where the date, description, amount and balance sit. ${acc.bank && acc.bank !== 'Other' ? `Layouts are shared by all your ${esc(acc.bank)} accounts.` : ''}</p>
+      <div class="set">${['app', 'web', 'pdf'].map((t) => { const l = getLayout(acc, t); return `<div class="set-row"><div class="grow">${TYPE_NAMES[t]}<div class="tiny">${l ? `Taught ${new Date(l.updated).toLocaleDateString('en-GB')} from ${esc(l.sample || 'a sample')}` : 'Automatic (standard reading)'}</div></div>
+        ${l ? `<button class="link" data-reset="${t}" style="color:var(--text-2)">Use automatic</button>` : ''}<button class="link" data-teach="${t}">${l ? 'Adjust' : 'Teach'}</button></div>`; }).join('')}</div>`);
+    $$('.sheet [data-teach]').forEach((b) => b.onclick = () => { closeSheet(); openTrainer({ accId, type: b.dataset.teach }); });
+    $$('.sheet [data-reset]').forEach((b) => b.onclick = async () => { delete S.layouts[layoutKey(acc, b.dataset.reset)]; await saveState(); toast('Back to automatic reading.'); openLayouts(accId); });
+  }
+
+  async function openTrainer({ accId, type, src }) {
+    const acc = acctOf(accId);
+    const T = { acc, type: type || (src && src.kind === 'pdf' ? 'pdf' : 'app'), src: src || null, page: 0, tool: 'amount', prof: null, imgUrl: null, pdfUrl: null, drag: null };
+    if (T.type !== 'pdf' && src && src.kind === 'pdf') T.type = 'pdf';
+    if (T.type === 'pdf' && src && src.kind !== 'pdf') T.type = 'app';
+    const el = document.createElement('div'); el.className = 'trainer'; document.body.appendChild(el);
+    busy = true; closeSheet();
+    const close = () => { el.remove(); busy = false; lastActive = Date.now(); if (T.imgUrl) URL.revokeObjectURL(T.imgUrl); };
+    const startProfile = () => {
+      const saved = getLayout(acc, T.type);
+      T.prof = saved ? JSON.parse(JSON.stringify(saved)) : P.suggestProfile(T.src.raw, T.type);
+      if (!T.prof.bands) T.prof.bands = {};
+    };
+    if (T.src) { startProfile(); if (T.src.kind !== 'pdf') T.imgUrl = URL.createObjectURL(T.src.file); }
+
+    async function pickSample() {
+      const inp = document.createElement('input'); inp.type = 'file'; inp.accept = T.type === 'pdf' ? 'application/pdf' : 'image/*';
+      inp.onchange = async () => {
+        const f = inp.files[0]; if (!f) return;
+        el.querySelector('.tr-body').innerHTML = `<div class="card"><h2><span class="spin"></span>&nbsp; Reading ${esc(f.name)}…</h2><div class="progress"><div id="trBar"></div></div></div>`;
+        try {
+          const prog = (p) => { const b = el.querySelector('#trBar'); if (b) b.style.width = Math.round(p * 100) + '%'; };
+          const res = T.type === 'pdf' ? await readPdf(f, prog) : await readImage(f, prog, null);
+          T.src = { file: f, kind: T.type === 'pdf' ? 'pdf' : 'screenshot', raw: res.raw };
+          if (T.imgUrl) URL.revokeObjectURL(T.imgUrl);
+          T.imgUrl = T.type === 'pdf' ? null : URL.createObjectURL(f);
+          T.page = 0; startProfile(); render();
+        } catch (e) { toast('Could not read that file: ' + (e.message || e)); render(); }
+      };
+      inp.click();
+    }
+
+    function preview() {
+      const res = P.parseWithProfile(T.src.raw, T.prof, { today: todayISO() });
+      const std = T.src.kind === 'pdf' ? P.parseStatementAuto(T.src.raw.rows) : P.parseScreenshotEx(T.src.raw.pages[0], { today: todayISO() });
+      const tx = res.txns;
+      let ok = 0, bad = 0;
+      for (let i = 0; i + 1 < tx.length; i++) {
+        const a = tx[i], b = tx[i + 1]; if (a.balance == null || b.balance == null) continue;
+        const e = (t) => (t.dir === 'in' ? t.amount : -t.amount);
+        if (Math.abs(b.balance + e(a) - a.balance) < 0.006 || Math.abs(a.balance + e(b) - b.balance) < 0.006) ok++; else bad++;
+      }
+      const inn = tx.filter((t) => t.dir === 'in').reduce((s, t) => s + t.amount, 0), out = tx.filter((t) => t.dir === 'out').reduce((s, t) => s + t.amount, 0);
+      return `<div class="small"><b>${tx.length}</b> transaction${tx.length === 1 ? '' : 's'} · <span class="amt in">+${fmt(inn)}</span> · <span class="amt out">−${fmt(out)}</span>
+        <span class="muted">(standard reading finds ${std.txns.length})</span></div>
+        ${ok + bad ? `<div class="banner ${bad ? 'warn' : 'info'}" style="margin:8px 0 0">${bad ? `⚠️ <div>${bad} place${bad === 1 ? '' : 's'} where balances don't add up. Check the Amount and Balance areas.</div>` : `✅ <div>All ${ok + 1} balances follow on from each other.</div>`}</div>` : ''}
+        <div class="tr-list">${tx.slice(0, 25).map((t) => `<div class="tr-li"><span class="tiny">${t.date ? shortDate(t.date) : '?'}</span><span class="nm">${esc(t.desc)}${t.detail ? `<small>${esc(t.detail)}</small>` : ''}</span><span class="amt num ${t.dir}">${t.dir === 'out' ? '−' : '+'}${fmt(t.amount)}</span>${t.balance != null ? `<span class="tiny num">${fmt(t.balance)}</span>` : ''}</div>`).join('') || '<div class="small muted">Nothing found yet. Mark at least the Amount area.</div>'}
+        ${tx.length > 25 ? `<div class="tiny">and ${tx.length - 25} more</div>` : ''}</div>`;
+    }
+
+    function stageHtml() {
+      const pg = T.src.raw.pages[T.page];
+      const pct = (v, of) => (v / of) * 100;
+      const words = pg.words.map((w) => `<i class="wb" style="left:${pct(w.bbox.x0, pg.width)}%;top:${pct(w.bbox.y0, pg.height)}%;width:${pct(w.bbox.x1 - w.bbox.x0, pg.width)}%;height:${pct(w.bbox.y1 - w.bbox.y0, pg.height)}%"></i>`).join('');
+      const bands = Object.entries(T.prof.bands).filter(([, b]) => Array.isArray(b)).map(([k, b]) =>
+        `<div class="band" data-k="${k}" style="left:${b[0] * 100}%;width:${(b[1] - b[0]) * 100}%;--bc:${FIELDS[k].c}"><span>${FIELDS[k].name}</span></div>`).join('');
+      return `<div class="tr-stage" style="aspect-ratio:${pg.width} / ${pg.height}">
+        ${T.src.kind === 'pdf' ? '<canvas class="tr-img" id="trCanvas"></canvas>' : `<img class="tr-img" src="${T.imgUrl}" alt="Sample">`}
+        <div class="tr-ov" id="trOv">${words}<div class="shade top" style="height:${(T.prof.top || 0) * 100}%"></div><div class="shade bottom" style="height:${(T.prof.bottom || 0) * 100}%"></div>${bands}<div class="band temp hidden" id="trTemp"></div></div></div>`;
+    }
+
+    async function drawPdfPage() {
+      const cv = el.querySelector('#trCanvas'); if (!cv) return;
+      const pdfjs = await loadPdfJs();
+      const doc = await pdfjs.getDocument({ data: new Uint8Array(await T.src.file.arrayBuffer()), isEvalSupported: false }).promise;
+      const page = await doc.getPage(T.page + 1); const vp1 = page.getViewport({ scale: 1 }); const vp = page.getViewport({ scale: 1100 / vp1.width });
+      cv.width = vp.width; cv.height = vp.height;
+      await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
+    }
+
+    function render() {
+      const isPdf = T.type === 'pdf';
+      el.innerHTML = `<div class="tr-head"><button class="icon-btn" id="trClose" aria-label="Close">✕</button>
+          <div class="grow"><b>Teach a layout</b><div class="tiny">${esc(acc.name)}${acc.bank ? ' · ' + esc(acc.bank) : ''}</div></div>
+          ${T.src ? '<button class="btn primary" id="trSave">Save</button>' : ''}</div>
+        <div class="tr-body">
+          ${isPdf ? '<div class="tr-type">PDF statements</div>' : `<div class="seg"><button data-type="app" class="${T.type === 'app' ? 'on' : ''}">Bank app</button><button data-type="web" class="${T.type === 'web' ? 'on' : ''}">Online banking</button></div>`}
+          ${!acc.bank ? `<div class="banner info">🏦 <div>Tip: set which bank this account is with (Settings → Accounts), so the layout is shared by all your accounts at that bank.</div></div>` : ''}
+          ${!T.src ? `<div class="card"><h2>Choose a sample</h2><p class="small muted">Pick one ${isPdf ? 'PDF statement' : T.type === 'web' ? 'online banking screenshot' : 'bank app screenshot'} from ${esc(acc.bank || acc.name)}. You'll mark where each part sits, and the app will read every file like it the same way.</p><button class="btn primary block" id="trPick">Choose a sample file</button></div>` : `
+          <div class="tr-tools">${Object.entries(FIELDS).map(([k, f]) => `<button class="chip-t ${T.tool === k ? 'on' : ''}" data-tool="${k}" style="--bc:${f.c}"><i></i>${f.name}</button>`).join('')}<button class="chip-t ${T.tool === 'clear' ? 'on' : ''}" data-tool="clear">✕ Remove</button></div>
+          <div class="tiny" style="margin:2px 2px 8px">Pick a part, then drag sideways across the sample where it appears. Use <b>Amount</b> for one column with signs or colours, or <b>Money out</b> and <b>Money in</b> when the bank uses two columns.</div>
+          ${stageHtml()}
+          ${isPdf && T.src.raw.pages.length > 1 ? `<div class="row between" style="margin:8px 0"><button class="btn" id="trPrev">‹ Page</button><span class="small">Page ${T.page + 1} of ${T.src.raw.pages.length}</span><button class="btn" id="trNext">Page ›</button></div>` : ''}
+          <div class="card" style="margin-top:12px"><h2>Options</h2>
+            <label class="field"><span>Dates are shown</span><select id="trDate">
+              ${[['auto', 'Work it out'], ['heading', 'As a heading above a group of entries'], ['column', 'On each line, in the Date area'], ['below', 'Under each entry']].map(([v, l]) => `<option value="${v}" ${(T.prof.dateMode || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+            <label class="field"><span>Money in and money out are shown by</span><select id="trMoney">
+              ${[['auto', 'Work it out'], ['colour', 'Colour (green in, red out)'], ['sign', 'Plus and minus signs'], ['columns', 'Separate Money in and Money out areas'], ['crdr', 'CR and DR']].map(([v, l]) => `<option value="${v}" ${(T.prof.moneyIn || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+            <label class="field"><span>Ignore the top of each ${isPdf ? 'page' : 'screenshot'}: <b id="trTopV">${Math.round((T.prof.top || 0) * 100)}%</b></span><input type="range" id="trTop" min="0" max="50" value="${Math.round((T.prof.top || 0) * 100)}"></label>
+            <label class="field"><span>Ignore the bottom: <b id="trBotV">${Math.round((T.prof.bottom || 0) * 100)}%</b></span><input type="range" id="trBot" min="0" max="50" value="${Math.round((T.prof.bottom || 0) * 100)}"></label>
+            <div class="row"><button class="btn" id="trSuggest" style="flex:1">Start again from suggestion</button><button class="btn" id="trPick2" style="flex:1">Use another sample</button></div>
+          </div>
+          <div class="card"><h2>What this layout reads</h2><div id="trPrev2">${preview()}</div></div>`}
+        </div>`;
+      el.querySelector('#trClose').onclick = close;
+      $$('.seg button', el).forEach((b) => b.onclick = () => { T.type = b.dataset.type; if (T.src) startProfile(); render(); });
+      const pick = el.querySelector('#trPick') || el.querySelector('#trPick2'); if (pick) pick.onclick = pickSample;
+      if (el.querySelector('#trPick2')) el.querySelector('#trPick2').onclick = pickSample;
+      if (!T.src) return;
+      if (T.src.kind === 'pdf') drawPdfPage();
+      el.querySelector('#trSave').onclick = save;
+      $$('.chip-t', el).forEach((b) => b.onclick = () => { T.tool = b.dataset.tool; $$('.chip-t', el).forEach((x) => x.classList.toggle('on', x === b)); });
+      const upd = () => { el.querySelector('#trPrev2').innerHTML = preview(); };
+      el.querySelector('#trDate').onchange = (e) => { T.prof.dateMode = e.target.value; upd(); };
+      el.querySelector('#trMoney').onchange = (e) => { T.prof.moneyIn = e.target.value; upd(); };
+      const range = (id, key, lbl) => { el.querySelector(id).oninput = (e) => { T.prof[key] = +e.target.value / 100; el.querySelector(lbl).textContent = e.target.value + '%'; el.querySelector(key === 'top' ? '.shade.top' : '.shade.bottom').style.height = e.target.value + '%'; }; el.querySelector(id).onchange = upd; };
+      range('#trTop', 'top', '#trTopV'); range('#trBot', 'bottom', '#trBotV');
+      el.querySelector('#trSuggest').onclick = () => { T.prof = P.suggestProfile(T.src.raw, T.type); render(); };
+      if (el.querySelector('#trPrev')) { el.querySelector('#trPrev').onclick = () => { T.page = Math.max(0, T.page - 1); render(); }; el.querySelector('#trNext').onclick = () => { T.page = Math.min(T.src.raw.pages.length - 1, T.page + 1); render(); }; }
+      bindDrag(upd);
+    }
+
+    function bindDrag(upd) {
+      const ov = el.querySelector('#trOv'); const tmp = el.querySelector('#trTemp');
+      const fx = (e) => { const r = ov.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)); };
+      ov.addEventListener('pointerdown', (e) => {
+        const x = fx(e);
+        if (T.tool === 'clear') {
+          const hit = Object.entries(T.prof.bands).find(([, b]) => Array.isArray(b) && x >= b[0] && x <= b[1]);
+          if (hit) { delete T.prof.bands[hit[0]]; render(); }
+          return;
+        }
+        T.drag = { x0: x, id: e.pointerId, moved: false };
+        tmp.style.setProperty('--bc', FIELDS[T.tool].c); tmp.classList.remove('hidden'); tmp.style.left = x * 100 + '%'; tmp.style.width = '0%';
+      });
+      ov.addEventListener('pointermove', (e) => {
+        if (!T.drag || e.pointerId !== T.drag.id) return;
+        const x = fx(e); if (Math.abs(x - T.drag.x0) > 0.01) T.drag.moved = true;
+        tmp.style.left = Math.min(x, T.drag.x0) * 100 + '%'; tmp.style.width = Math.abs(x - T.drag.x0) * 100 + '%';
+      });
+      const end = (e) => {
+        if (!T.drag || e.pointerId !== T.drag.id) return;
+        const x = fx(e); const a = Math.min(x, T.drag.x0), b = Math.max(x, T.drag.x0); const moved = T.drag.moved; T.drag = null;
+        tmp.classList.add('hidden');
+        if (!moved || b - a < 0.02) return;
+        const k = T.tool;
+        T.prof.bands[k] = [Math.round(a * 1000) / 1000, Math.round(b * 1000) / 1000];
+        if (k === 'amount') { delete T.prof.bands.out; delete T.prof.bands.in; if (T.prof.moneyIn === 'columns') T.prof.moneyIn = 'auto'; }
+        if (k === 'out' || k === 'in') { delete T.prof.bands.amount; T.prof.moneyIn = 'columns'; }
+        if (k === 'date' && (T.prof.dateMode || 'auto') === 'auto') T.prof.dateMode = 'column';
+        render(); upd && upd();
+      };
+      ov.addEventListener('pointerup', end); ov.addEventListener('pointercancel', () => { T.drag = null; tmp.classList.add('hidden'); });
+    }
+
+    async function save() {
+      const b = T.prof.bands;
+      if (!b.amount && !(b.out || b.in)) { toast('Mark the Amount area first (or Money out and Money in).'); return; }
+      S.layouts = S.layouts || {};
+      S.layouts[layoutKey(acc, T.type)] = { ...T.prof, updated: Date.now(), sample: T.src.file ? T.src.file.name : 'a sample' };
+      await saveState();
+      close();
+      toast(`Saved. ${TYPE_NAMES[T.type]} from ${acc.bank || acc.name} will be read this way.`, true);
+      if (ui.review && ui.review.items) { buildItems(ui.review); if (ui.tab === 'upload') renderReview(); }
+    }
+    render();
   }
 
   /* ================= Transactions ================= */
@@ -1085,9 +1329,10 @@
         <div class="set-row"><div class="grow">Pay day if no salary is found<div class="tiny">Pay cycles normally start on the day your salary comes in</div></div><select id="sPayDay"><option value="">Auto (${payDay()})</option>${Array.from({ length: 31 }, (_, i) => `<option value="${i + 1}" ${st.payDay === i + 1 ? 'selected' : ''}>${i + 1}</option>`).join('')}</select></div>
       </div>
       <h4>Accounts</h4><div class="set" id="acctList">${S.accounts.map((a) => `<div class="acct" data-id="${a.id}">
-          <input type="text" value="${esc(a.name)}" aria-label="Account name" data-f="name">
+          <div class="row"><input type="text" value="${esc(a.name)}" aria-label="Account name" data-f="name" style="flex:1;width:0">
+            <select data-f="bank" aria-label="Bank" style="flex:1;width:0"><option value="">Which bank?</option>${BANKS.map((b) => `<option ${a.bank === b ? 'selected' : ''}>${b}</option>`).join('')}</select></div>
           <div class="row" style="margin-top:6px"><input type="number" inputmode="decimal" data-f="amt" placeholder="Starting balance" value="${a.start ? a.start.amount : ''}" style="flex:1;width:0"><input type="date" data-f="date" value="${a.start ? a.start.date : todayISO()}" style="flex:1;width:0"></div>
-          <div class="tiny" style="margin-top:4px">Starting balance is only used until a website screenshot or statement shows the real one.</div></div>`).join('')}</div>
+          <div class="row between" style="margin-top:4px"><span class="tiny">Starting balance is only used until a website screenshot or statement shows the real one.</span><button class="link" data-layouts="${a.id}" style="white-space:nowrap">Reading layouts ›</button></div></div>`).join('')}</div>
       <button class="btn block" id="sAddAcct" style="margin-top:8px">Add another account</button>
       <h4>Appearance</h4><div class="set">
         <div class="set-row" style="flex-wrap:wrap"><div class="grow" style="flex-basis:100%">Colour theme</div>
@@ -1125,10 +1370,12 @@
     $$('#acctList .acct').forEach((row) => row.addEventListener('change', async () => {
       const a = S.accounts.find((x) => x.id === row.dataset.id);
       a.name = row.querySelector('[data-f=name]').value.trim() || a.name;
+      a.bank = row.querySelector('[data-f=bank]').value || '';
       const amt = parseFloat(row.querySelector('[data-f=amt]').value);
       a.start = isFinite(amt) ? { amount: P.round2(amt), date: row.querySelector('[data-f=date]').value || todayISO() } : null;
       await saveSettings();
     }));
+    $$('[data-layouts]').forEach((b) => b.onclick = () => openLayouts(b.dataset.layouts));
     $('#sAddAcct').onclick = async () => { const name = await askText('Name of the account (for example Maybank Savings)', 'Account name'); if (!name) return;
       S.accounts.push({ id: 'a' + uid().slice(0, 8), name: name.trim(), start: null }); await saveState(); openSettings(); };
     $$('.swatch').forEach((b) => b.onclick = () => { Theme.set({ theme: b.dataset.theme }); $$('.swatch').forEach((x) => x.classList.toggle('on', x === b)); render(); });
