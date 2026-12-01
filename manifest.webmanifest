@@ -1,7 +1,7 @@
 {
   "name": "Spending Tracker",
   "short_name": "Spending",
-  "description": "Private RHB spending tracker that runs on your phone.",
+  "description": "Private spending tracker that reads your bank screenshots and statements, on your phone.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

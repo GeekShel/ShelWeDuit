@@ -103,7 +103,7 @@
     return {
       version: 1,
       settings: { warnLimit: 0, critLimit: 0, periodMode: 'month', payDay: 0, autoLockMin: 2, backupDays: 7, lastBackup: 0, lastAccount: 'main', createdAt: Date.now() },
-      accounts: [{ id: 'main', name: 'RHB', start: null }],
+      accounts: [{ id: 'main', name: 'Main account', start: null }],
       categories: P.DEFAULT_CATEGORIES.map((c) => ({ ...c, counts: c.id !== 'income' })),
       rules: {},
       txns: [],
@@ -212,7 +212,7 @@
   function migrate() {
     S.settings = { ...freshState().settings, ...S.settings };
     if (!S.accounts || !S.accounts.length) {
-      S.accounts = [{ id: 'main', name: 'RHB', start: S.settings.startBalance || null }];
+      S.accounts = [{ id: 'main', name: 'Main account', start: S.settings.startBalance || null }];
       delete S.settings.startBalance;
     }
     for (const t of S.txns) if (!t.accountId) t.accountId = S.accounts[0].id;
@@ -602,12 +602,14 @@
       <div class="drop">
         <svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="var(--navy-2)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg>
         <h2 style="margin:10px 0 4px">Add screenshots or statements</h2>
-        <div class="muted small">RHB app or website screenshots, or PDF statements. You can pick several at once.</div>
+        <div class="muted small">Screenshots from your banking app or online banking, or PDF bank statements. You can pick several at once.</div>
         <button class="btn primary big-btn" id="pick">Choose files</button>
       </div>
       <div class="card" style="margin-top:14px"><h2>Tips for the best reading</h2>
-        <div class="small muted">• Screenshots from the RHB <b>website</b> include your balance, so they keep the top bar exact.<br>
-        • Overlapping screenshots are fine. Repeats are flagged before anything is saved.<br>
+        <div class="small muted">• Choose the right account when you review, so each bank keeps its own balance.<br>
+        • Screenshots that show a balance on each line (often online banking) keep the top bar exact.<br>
+        • Take screenshots in order. Overlaps are fine, because repeats are flagged before anything is saved.<br>
+        • PDF statements read most accurately. Scanned or photographed statements can't be read yet.<br>
         • Nothing leaves your phone. Reading happens right here.</div>
       </div>`;
     $('#pick').onclick = () => $('#fileInput').click();
@@ -646,7 +648,7 @@
         sources.push({ fileKey: fi, file: f, kind: isPdf ? 'pdf' : 'screenshot', count: res.txns.length, period: res.period, thumb: res.thumb });
         if (!res.txns.length) problems.push(`${f.name}: no transactions found`);
         res.txns.forEach((t, i) => items.push({ ...t, key: `${fi}:${i}`, fileKey: fi, seq: isPdf ? i : 1e6 - order++,
-          category: P.guessCategory(t, S.rules), guess: P.guessCategory(t, S.rules), include: true }));
+          category: P.guessCategory(t, S.rules), guess: P.guessCategory(t, S.rules), include: !t.amountCheck, userSet: !!t.amountCheck }));
       } catch (e) {
         console.error(e);
         problems.push(`${f.name}: ${e.message || 'could not be read'}`);
@@ -696,7 +698,7 @@
             <div style="flex:1;min-width:0">
               <div class="row between"><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.desc)}</b><span class="amt num ${it.dir}">${it.dir === 'out' ? '−' : '+'}${fmt(it.amount)}</span></div>
               <div class="tiny">${niceDate(it.date)} · ${esc(R.sources[it.fileKey].file.name)}${it.balance != null ? ' · balance ' + fmt(it.balance) : ''}</div>
-              <div style="margin-top:4px">${it.dateCheck ? '<span class="tag dup">Date not on screenshot, please check</span> ' : ''}${it.balanceWarn ? '<span class="tag dup">Balance doesn\'t add up here</span> ' : ''}${it.dup ? `<span class="tag dup">${it.dup.level === 'likely' ? 'Likely repeat' : 'Possible repeat'} of ${esc(it.dup.match.desc)}, ${niceDate(it.dup.match.date, false)}${it.dup.where === 'batch' ? ' (in this upload)' : ''}</span>` : '<span class="tag new">New</span>'}</div>
+              <div style="margin-top:4px">${it.dateCheck ? '<span class="tag dup">Date not on screenshot, please check</span> ' : ''}${it.amountCheck ? '<span class="tag dup">Amount unclear, please check and tick</span> ' : ''}${it.balanceWarn ? '<span class="tag dup">Balance doesn\'t add up here</span> ' : ''}${it.dup ? `<span class="tag dup">${it.dup.level === 'likely' ? 'Likely repeat' : 'Possible repeat'} of ${esc(it.dup.match.desc)}, ${niceDate(it.dup.match.date, false)}${it.dup.where === 'batch' ? ' (in this upload)' : ''}</span>` : '<span class="tag new">New</span>'}</div>
             </div>
           </div>
           <details style="margin-top:6px"><summary class="small muted">Edit details</summary>
@@ -816,9 +818,9 @@
       progress((p - 1) / doc.numPages, `Page ${p} of ${doc.numPages}`);
       const page = await doc.getPage(p);
       const tc = await page.getTextContent();
-      for (const it of tc.items) if (it.str) items.push({ str: it.str, x: it.transform[4], y: it.transform[5], page: p });
+      for (const it of tc.items) if (it.str) items.push({ str: it.str, x: it.transform[4], y: it.transform[5], w: it.width, page: p });
     }
-    const res = P.parseStatement(P.pdfItemsToRows(items));
+    const res = P.parseStatementAuto(P.pdfItemsToRows(items));
     if (!res.txns.length && items.length < 20) throw new Error('this PDF has no readable text (it may be a scanned image)');
     let thumb = null;
     try {

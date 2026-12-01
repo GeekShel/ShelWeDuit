@@ -80,8 +80,10 @@
     for (let i = 0; i < ws.length; i++) {
       const w = ws[i];
       if (w.bbox.x0 < width * 0.4) continue;
+      const paren = /^\(.*\d.*\)$/.test(w.text);
       const raw = w.text.replace(/^[(\[{'"‘’“”]+|[,;:'"’”)\]}]+$|\.$/g, '').replace(/^([+\-–—~]?)(MYR|MVR|RM)/i, '$1');
       const m = fixDigits(raw).match(/^([+\-–—~]?)(\d{1,3}(?:[,.]\d{3})*[.,]\d{2})$/);
+      if (m && paren && !m[1]) m[1] = '-';
       if (!m) continue;
       const num = m[2].replace(/[.,](\d{2})$/, '#$1').replace(/[.,]/g, '').replace('#', '.');
       const value = parseFloat(num);
@@ -104,63 +106,108 @@
     return figs;
   }
 
+  const SHOT_OPEN = /(opening|beginning|closing|ending|available|current|ledger)\s+balance|baki\s+(mula|awal|akhir|semasa|tersedia)|balance\s+(b\/f|c\/f)/i;
+  const HAS_TIME = /\b\d{1,2}:\d{2}(\s*[AP]M)?\b/i;
   function parseScreenshotEx(ocr, opts = {}) {
     const width = ocr.width || Math.max(...ocr.words.map((w) => w.bbox.x1));
-    const rows = groupRows(ocr.words);
-    const txns = [];
-    let date = opts.carryDate || null;
-    let cur = null;
-    let curRow = -1;
-    let titleH = 0;
-    rows.forEach((row, ri) => {
+    const rows0 = groupRows(ocr.words);
+
+    // Column headings on web tables (Debit / Credit / Balance), if any.
+    let cols = null;
+    for (const r of rows0) {
+      const pick = (re) => { const w = r.words.find((x) => re.test(x.text)); return w ? (w.bbox.x0 + w.bbox.x1) / 2 : null; };
+      const o = pick(/^(Debit|Withdrawals?|Pengeluaran|Keluar|DR)$/i), n = pick(/^(Credit|Kredit|Deposits?|Simpanan|Masuk|CR)$/i);
+      if (o != null && n != null) { cols = { out: o, in: n, bal: pick(/^(Balance|Baki)$/i), y: r.y1 }; break; }
+    }
+
+    // First pass: what kind of line is each row?
+    const info = rows0.map((row) => {
       const text = row.text.trim();
-      if (!text) return;
-      if (UI_NOISE.test(text) || PIDM.test(text) || /^[^\w]*$/.test(text)) return;
-      const figs = findFigures(row, width);
-      const dm = findDate(text);
-      let rowDate = null;
-      if (dm && !figs.length) {
-        // A date heading.
+      const skip = !text || UI_NOISE.test(text) || PIDM.test(text) || /^[^\w]*$/.test(text) || (cols && row.y1 <= cols.y);
+      const figs = skip ? [] : findFigures(row, width);
+      const dm = skip ? null : findDate(text);
+      return { row, text, skip, figs, dm, kind: skip ? 'skip' : dm && !figs.length ? 'date' : figs.length ? 'amt' : 'text' };
+    });
+    // Dates can be headings over a group (most apps) or sit under each entry (some apps).
+    const idx = (k) => info.map((x, i) => (x.kind === k ? i : -1)).filter((i) => i >= 0);
+    const dRows = idx('date'), aRows = idx('amt');
+    let below = false;
+    if (dRows.length && aRows.length) {
+      const withTime = dRows.filter((i) => HAS_TIME.test(info[i].text)).length;
+      const since = dRows.map((i) => { const p = aRows.filter((a) => a < i).pop(); return p == null ? 99 : i - p; });
+      const until = dRows.map((i) => { const n = aRows.find((a) => a > i); return n == null ? 99 : n - i; });
+      const avg = (a) => { const v = a.filter((x) => x < 99); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : 99; };
+      below = (withTime >= dRows.length * 0.5 && aRows[0] < dRows[0]) || (aRows[0] < dRows[0] && avg(since) < avg(until) && dRows.length >= aRows.length * 0.6);
+    }
+
+    const txns = [];
+    let date = below ? null : (opts.carryDate || null);
+    let cur = null; let curRow = -1; let titleH = 0;
+    info.forEach((x, ri) => {
+      let { row, text, figs, dm } = x;
+      if (x.kind === 'skip') return;
+      if (x.kind === 'date') {
+        if (below) { const t = [...txns].reverse().find((q) => !q.date); if (t) t.date = dm.iso; return; }
         date = dm.iso;
-        // Entries above the first date heading on a screenshot with no earlier date: borrow this one, flagged.
         for (const t of txns) if (!t.date) { t.date = date; t.dateCheck = true; }
         cur = null; return;
       }
+      let rowDate = null;
       if (dm && figs.length) {
-        // Some banks put the date on the same line as the amount.
         rowDate = dm.iso;
         const dw = new Set(dm.text.split(/\s+/));
         row = { ...row, words: row.words.filter((w) => !dw.has(w.text.replace(/,$/, ''))) };
       }
       const used = new Set(figs.flatMap((f) => f.words));
       const leftText = row.words.filter((w) => !used.has(w)).map((w) => w.text).join(' ').replace(/\s+/g, ' ').trim();
+      if (figs.length && SHOT_OPEN.test(leftText)) { cur = null; return; } // opening/closing balance lines aren't spending
 
-      let amountFig = figs.find((f) => f.colour === 'red' || f.colour === 'green') || figs.find((f) => f.sign);
-      let balFig = figs.find((f) => f !== amountFig && f.colour === 'grey' && !f.sign);
-      // Mobile website: the balance sits on the line under the amount.
+      // Work out which figure is the amount and which is the balance.
+      let amountFig = null, balFig = null, dirSure = false, colDir = null;
+      if (cols) {
+        for (const f of figs) {
+          const cx = (f.words[0].bbox.x0 + f.words[0].bbox.x1) / 2;
+          const d = { out: Math.abs(cx - cols.out), in: Math.abs(cx - cols.in), bal: cols.bal != null ? Math.abs(cx - cols.bal) : Infinity };
+          const k = d.out <= d.in && d.out <= d.bal ? 'out' : d.in <= d.bal ? 'in' : 'bal';
+          if (k === 'bal') balFig = balFig || f; else if (!amountFig) { amountFig = f; colDir = k; }
+        }
+      }
+      if (!amountFig) {
+        amountFig = figs.find((f) => f.colour === 'red' || f.colour === 'green') || figs.find((f) => f.sign);
+        balFig = balFig || figs.find((f) => f !== amountFig && f.colour === 'grey' && !f.sign);
+      }
+      // Phone website: the balance sits on the line under the amount.
       if (!amountFig && figs.length === 1 && balFig && cur && cur.balance == null && ri - curRow <= 2) {
         cur.balance = balFig.value;
         if (leftText) cur.details.push(leftText);
         return;
       }
-      // Colour not detected: two figures means amount then balance; one means just the amount.
       if (!amountFig && figs.length) { amountFig = figs[0]; balFig = figs.length > 1 ? figs[figs.length - 1] : null; }
       if (amountFig) {
         let dir;
-        if (amountFig.colour === 'red') dir = 'out';
-        else if (amountFig.colour === 'green') dir = 'in';
-        else if (/[-–—~]/.test(amountFig.sign)) dir = 'out';
-        else if (amountFig.sign === '+') dir = 'in';
+        if (amountFig.colour === 'red') { dir = 'out'; dirSure = true; }
+        else if (amountFig.colour === 'green') { dir = 'in'; dirSure = true; }
+        else if (/[-–—~]/.test(amountFig.sign)) { dir = 'out'; dirSure = true; }
+        else if (amountFig.sign === '+') { dir = 'in'; dirSure = true; }
+        else if (colDir) { dir = colDir; dirSure = true; }
         else dir = 'out';
-        cur = { date: rowDate || date, title: leftText, details: [], amount: amountFig.value, dir, balance: balFig ? balFig.value : null, y: row.y0 };
+        cur = { date: rowDate || date, title: leftText, details: [], amount: amountFig.value, dir, dirSure, balance: balFig ? balFig.value : null, y: row.y0 };
         curRow = ri; titleH = row.h;
         txns.push(cur);
         return;
       }
-      if (!cur || !leftText) return;
-      // A row that mentions MYR but whose figure couldn't be read is a cut-off entry: stop here.
+      if (!leftText) return;
+      // An amount that couldn't be read cleanly: keep the entry, flagged, rather than lose it.
+      const blurred = leftText.match(/^(.*?)\s*([+\-–~]?)\s*\b(?:MYR|MVR|RM)\s*([+\-–~]?)\s*([\dOoIl][\dOoIl.,]*)\s*$/);
+      if (blurred && blurred[1] && /[A-Za-z]{3}/.test(blurred[1]) && date) {
+        const digits = fixDigits(blurred[4]).match(/\d+[.,]\d{2}/);
+        const sign = blurred[2] || blurred[3];
+        cur = { date: rowDate || date, title: blurred[1], details: [], amount: digits ? parseFloat(digits[0].replace(',', '.')) : 0,
+          dir: /[-–~]/.test(sign) ? 'out' : sign === '+' ? 'in' : 'out', dirSure: !!sign, balance: null, y: row.y0, amountCheck: true };
+        curRow = ri; titleH = row.h; txns.push(cur); return;
+      }
+      if (!cur) return;
       if (/MYR|MVR/i.test(leftText)) { cur = null; return; }
-      // A wrapped long title: same text size as the title and nothing else read yet.
       if (!cur.details.length && row.h >= titleH * 0.9 && /^[A-Z &().,'\-/]+$/.test(leftText) &&
           !/^(MYDEBIT|FPX|DUITNOW|FUND)/i.test(leftText)) {
         cur.title = (cur.title + ' ' + leftText).trim();
@@ -168,7 +215,27 @@
         cur.details.push(leftText);
       }
     });
+
+    // Where balances are shown, they settle any direction we weren't sure about.
+    const withBal = txns.filter((t) => t.balance != null);
+    if (withBal.length >= 2) {
+      const fits = (newer, older, dir) => Math.abs(older.balance + (dir === 'in' ? newer.amount : -newer.amount) - newer.balance) < 0.006;
+      let descOk = 0, ascOk = 0;
+      for (let i = 0; i + 1 < txns.length; i++) {
+        const a = txns[i], b = txns[i + 1]; if (a.balance == null || b.balance == null) continue;
+        if (fits(a, b, 'in') || fits(a, b, 'out')) descOk++;
+        if (fits(b, a, 'in') || fits(b, a, 'out')) ascOk++;
+      }
+      const newestFirst = descOk >= ascOk;
+      for (let i = 0; i < txns.length; i++) {
+        const t = txns[i]; if (t.dirSure || t.balance == null) continue;
+        const older = newestFirst ? txns[i + 1] : txns[i - 1];
+        if (older && older.balance != null) { if (fits(t, older, 'in')) t.dir = 'in'; else if (fits(t, older, 'out')) t.dir = 'out'; }
+      }
+    }
+    const lastDate = below ? (txns.length ? txns[txns.length - 1].date || opts.carryDate : opts.carryDate) : date;
     const out = txns
+      .map((t) => (t.date ? t : { ...t, date: opts.carryDate || null, dateCheck: true }))
       .filter((t) => (t.title || t.details.length) && t.date)
       .map((t) => ({
         date: t.date,
@@ -178,9 +245,10 @@
         dir: t.dir,
         balance: t.balance == null ? null : round2(t.balance),
         dateCheck: !!t.dateCheck,
+        amountCheck: !!t.amountCheck,
         y: t.y,
       }));
-    return { txns: out, lastDate: date };
+    return { txns: out, lastDate };
   }
   function parseScreenshot(ocr, opts) { return parseScreenshotEx(ocr, opts).txns; }
 
@@ -311,6 +379,178 @@
       };
     });
     return { txns: out, period, opening, closing };
+  }
+
+  /* ---------------- General statement reader (any bank) ---------------- */
+  const MONEY_G = /(-?\(?)\s*(?:RM|MYR)?\s*([+\-]?)\s*(\d{1,3}(?:,\d{3})+\.\d{2}|\d+\.\d{2})(?![\d.])\)?\s*([+\-](?![\d]))?\s*(CR|DR|Cr|Dr)?\b/g;
+  const LEAD_DATE = new RegExp('^\\s*(?:' + [
+    '(\\d{1,2})[/\\-.](\\d{1,2})(?:[/\\-.](\\d{2,4}))?',           // 01/02/26, 01-02-2026, 15/06
+    '(\\d{1,2})\\s+([A-Za-z]{3,9})\\.?(?:,?\\s+(\\d{2,4}))?',      // 2 Sep, 01 Sep 26, 1 Sep 2026
+  ].join('|') + ')(?=\\s|$)');
+  const OPENING = /(BEGINNING|OPENING|BEGIN)\s+BALANCE|BALANCE\s+B\/?F|B\/F\s+BALANCE|BROUGHT\s+FORWARD|BAKI\s+(MULA|AWAL|BAWA|DIBAWA)|PREVIOUS\s+(STATEMENT\s+)?BALANCE/i;
+  const CLOSING = /(CLOSING|ENDING)\s+BALANCE|C\/F\s+BALANCE|BALANCE\s+C\/?F|CARRIED\s+FORWARD|BAKI\s+(AKHIR|PENUTUP)|TOTAL\s+COUNT|^\s*(TOTAL|JUMLAH)\b/i;
+  const NOISE = /PIDM|Page\s+\d|MUKA\s*\/|^\s*Muka|Member of|Reg\.?\s*No|Berhad\s*\(|Statement\s+(Date|Period)|TARIKH PENYATA|Account\s+(No|Number|Summary|Holder|Name)|Nombor Akaun|^\s*(Date|Tarikh|ENTRY DATE|TARIKH MASUK)\b|Description|BUTIR URUSNIAGA|e-?Statement|^\s*Transactions\s*$|Perhatian|Perhation|^\s*\(?\d\)?\s*(Semua|Sila|All items|Please)|All items and balances|Please notify|Sila beritahu/i;
+  const TIME_ONLY = /^\s*\d{1,2}:\d{2}(\s*[AP]M)?\s*$/i;
+  const GENERIC_CODE = /TFR|TRF|TRANSFER|IBG|GIRO|DUITNOW|DNOW|FPX|PAYMENT\s+(FR|TO)|SALE DEBIT|DEBIT CARD|POS\b|INST|IBK|MBK|CMS|JOMPAY|^\s*(To|From)\s*$|FUND/i;
+  const FILLER = /^(DUITNOW( QR| TRANSFER)?|QR (P2P )?PAYMENT|MBB CT-?|Interbank GIRO|Fund transfer|Transfer|Money movement|GX Account|QR payment|Duitnow - .*|number|SALE DEBIT|Outward ACH|Ref\.? ID:.*)$/i;
+
+  function moneyIn(text) {
+    const out = []; let m; MONEY_G.lastIndex = 0;
+    while ((m = MONEY_G.exec(text))) {
+      const neg = /-|\(/.test(m[1]) || m[2] === '-' || m[4] === '-' || /^dr$/i.test(m[5] || '');
+      const pos = m[2] === '+' || m[4] === '+' || /^cr$/i.test(m[5] || '');
+      out.push({ value: parseFloat(m[3].replace(/,/g, '')), sign: neg ? '-' : pos ? '+' : '', index: m.index, len: m[0].length });
+    }
+    return out;
+  }
+  function leadDate(text, yearHint) {
+    const m = text.match(LEAD_DATE); if (!m) return null;
+    let d, mo, y;
+    if (m[1]) { d = +m[1]; mo = +m[2]; y = m[3]; }
+    else { d = +m[4]; mo = monthIndex(m[5]) + 1; y = m[6]; if (!mo) return null; }
+    if (!(d >= 1 && d <= 31 && mo >= 1 && mo <= 12)) return null;
+    if (y) { y = +y; if (y < 100) y += 2000; }
+    return { d, mo, y: y || null, len: m[0].length };
+  }
+
+  // rows: [{page, y, items:[{x, str}]}]
+  function parseStatementGeneric(rows) {
+    const texts = rows.map((r) => ({ r, t: rowText(r) }));
+    // Year: from the latest full date anywhere in the document (headers or rows).
+    let ref = null;
+    for (const { t } of texts) {
+      const all = t.match(/\b(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})\b|\b(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})\b|\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{4})\b/g) || [];
+      for (const s of all) {
+        let y, mo, d = 28; let m;
+        if ((m = s.match(/(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})/))) { d = +m[1]; mo = +m[2]; y = +m[3]; }
+        else if ((m = s.match(/(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})/))) { d = +m[1]; mo = monthIndex(m[2]) + 1; y = +m[3]; }
+        else if ((m = s.match(/([A-Za-z]+)\s+(\d{4})/))) { mo = monthIndex(m[1]) + 1; y = +m[2]; }
+        if (!mo || mo > 12) continue; if (y < 100) y += 2000; if (y < 2000 || y > 2100) continue;
+        const v = iso(y, mo, Math.min(d, 28));
+        if (!ref || v > ref) ref = v;
+      }
+    }
+    const refY = ref ? +ref.slice(0, 4) : new Date().getFullYear();
+    const refM = ref ? +ref.slice(5, 7) : 12;
+
+    // Debit / credit / balance column positions from a header row.
+    let colOut = null, colIn = null, colBal = null;
+    for (const { r } of texts) {
+      const find = (re) => { const it = r.items.find((i) => re.test(i.str)); return it ? it.x + (it.w || 0) / 2 : null; };
+      const o = find(/^\s*(Debit|Withdrawals?|Pengeluaran|Keluar|Money out)\b/i), n = find(/^\s*(Credit|Kredit|Deposits?|Simpanan|Masuk|Money in)\b/i);
+      if (o != null && n != null) { colOut = o; colIn = n; colBal = find(/^\s*(Balance|Baki)\b/i); break; }
+    }
+
+    const txns = []; let cur = null; let pending = null; let prevBal = null; let opening = null, closing = null; let started = false;
+    const close = () => { cur = null; };
+    for (const { r, t } of texts) {
+      const text = t.trim(); if (!text) continue;
+      const money = moneyIn(text);
+      if (OPENING.test(text)) { if (money.length) { prevBal = money[money.length - 1].value; if (opening == null) opening = prevBal; else txns.push({ marker: prevBal }); } close(); pending = null; started = true; continue; }
+      if (CLOSING.test(text)) { if (/BALANCE|BAKI/i.test(text) && money.length) closing = money[money.length - 1].value; close(); pending = null; continue; }
+      if (NOISE.test(text) && !leadDate(text)) { close(); continue; }
+      const ld = leadDate(text);
+      if (ld) {
+        let rest = text.slice(ld.len).trim();
+        const ld2 = leadDate(rest); if (ld2) rest = rest.slice(ld2.len).trim(); // card statements: post date + transaction date
+        let year = ld.y || (ld.mo > refM ? refY - 1 : refY);
+        const date = iso(year, ld.mo, ld.d);
+        const restMoney = moneyIn(rest);
+        if (!restMoney.length) { // date on its own line: details and amount follow on later lines
+          pending = { date, lines: rest && !TIME_ONLY.test(rest) ? [rest] : [] }; close(); started = true; continue;
+        }
+        pending = null;
+        const desc = rest.slice(0, restMoney[0].index).replace(/\s+\d{3}\s*$/, '').trim();
+        const serial = (rest.slice(0, restMoney[0].index).match(/\s(\d{3})\s*$/) || [])[1] || '';
+        cur = makeTxn(date, desc, [], restMoney, r, rest);
+        cur.serial = serial;
+        txns.push(cur); started = true; continue;
+      }
+      if (pending) {
+        if (money.length && !/[A-Za-z]{4,}/.test(text.slice(0, money[0].index))) {
+          // the amount line that finishes an entry (e.g. "+100.00 110.00")
+          const desc = pending.lines.filter((l) => !TIME_ONLY.test(l))[0] || '';
+          cur = makeTxn(pending.date, desc, pending.lines.slice(1), money, r, text);
+          txns.push(cur); pending = null; continue;
+        }
+        if (money.length) { // one-line entry like "Interest earned +0.01 118.71"
+          cur = makeTxn(pending.date, text.slice(0, money[0].index).trim(), [], money, r, text);
+          txns.push(cur); pending = null; continue;
+        }
+        if (!TIME_ONLY.test(text) && pending.lines.length < 8) pending.lines.push(text);
+        continue;
+      }
+      if (cur && !money.length && cur.lines.length < 6 && started) cur.lines.push(text);
+    }
+
+    function makeTxn(date, desc, lines, money, r, text) {
+      let amount, balance = null;
+      if (money.length >= 2) { amount = money[money.length - 2]; balance = money[money.length - 1]; }
+      else amount = money[0];
+      // Which column is the amount in?
+      let colDir = null;
+      if (colOut != null && colIn != null) {
+        const xOf = (m) => { // approximate x from the item holding this text
+          let acc = 0; for (const it of r.items) { const s = it.str; const at = text.indexOf(s, acc); if (at >= 0 && at <= m.index && m.index < at + s.length + 2) return it.x + (it.w || 0) / 2; if (at >= 0) acc = at; }
+          return null; };
+        const x = xOf(amount);
+        if (x != null) colDir = Math.abs(x - colOut) < Math.abs(x - colIn) ? 'out' : 'in';
+      }
+      return { date, code: desc, lines: [...lines], amount: amount.value, sign: amount.sign, colDir, balance: balance ? (balance.sign === '-' ? -balance.value : balance.value) : null };
+    }
+
+    // Decide direction: balance maths first, then signs, then columns, then words.
+    let bal = opening;
+    for (const t of txns) {
+      if (t.marker != null) { bal = t.marker; continue; } // another account's opening balance in the same statement
+      let dir = null;
+      if (bal != null && t.balance != null) {
+        if (Math.abs(bal - t.amount - t.balance) < 0.006) dir = 'out';
+        else if (Math.abs(bal + t.amount - t.balance) < 0.006) dir = 'in';
+      }
+      if (!dir && t.sign) dir = t.sign === '-' ? 'out' : 'in';
+      if (!dir && t.colDir) dir = t.colDir;
+      if (!dir) dir = /\b(CR|CREDIT|DEPOSIT|RECEIVE|RECEIVED|INWARD|SALARY|REFUND|INTEREST|PROFIT|DIVIDEND|FROM)\b/i.test(t.code) && !/\bDR\b/i.test(t.code) ? 'in' : 'out';
+      t.dir = dir;
+      if (t.balance != null) bal = t.balance;
+      else if (bal != null) bal = bal + (dir === 'in' ? t.amount : -t.amount);
+    }
+    if (opening == null && txns.length && txns[0].balance != null) opening = round2(txns[0].balance + (txns[0].dir === 'out' ? txns[0].amount : -txns[0].amount));
+
+    const out = txns.filter((t) => t.marker == null).map((t, i) => {
+      const lines = t.lines.map((l) => l.replace(/\s*\*+\s*$/, '').trim()).filter((l) => l && !TIME_ONLY.test(l));
+      const isRef = (l) => !/\s/.test(l) && /\d/.test(l) && !/^[A-Za-z]+$/.test(l);
+      const meaningful = lines.filter((l) => /[A-Za-z]{2}/.test(l) && !isRef(l) && !FILLER.test(l) && !/^(Ref|QR|INV|D\d)/.test(l));
+      let desc = t.code.replace(/\s+/g, ' ').trim();
+      let notes = meaningful;
+      if ((!desc || GENERIC_CODE.test(desc)) && meaningful.length) { desc = meaningful[0]; notes = meaningful.slice(1); }
+      if (!desc) desc = 'Unknown';
+      desc = desc.replace(/^(To|From)\s+/, (m) => m); // keep "To X" / "From X"
+      const code = t.code && t.code !== desc ? [t.code] : [];
+      return { date: t.date, desc: tidy(desc), detail: [...code, ...notes.filter((n) => n !== desc)].map(tidy).filter(Boolean).join(' · '),
+        amount: round2(t.amount), dir: t.dir, balance: t.balance == null ? null : round2(t.balance), serial: t.serial || '' };
+    });
+    const dates = out.map((t) => t.date).sort();
+    return { txns: out, period: dates.length ? { from: dates[0], to: dates[dates.length - 1] } : null, opening, closing };
+  }
+
+  // Use the RHB reader when it fits the document, otherwise the general one. Prefer whichever balances.
+  function parseStatementAuto(rows) {
+    const score = (res) => {
+      if (!res.txns.length) return -1;
+      const withBal = res.txns.filter((t) => t.balance != null);
+      let ok = 0, bal = res.opening;
+      for (const t of res.txns) {
+        if (bal != null && t.balance != null && Math.abs(bal + (t.dir === 'in' ? t.amount : -t.amount) - t.balance) < 0.006) ok++;
+        if (t.balance != null) bal = t.balance; else if (bal != null) bal += t.dir === 'in' ? t.amount : -t.amount;
+      }
+      return res.txns.length + ok * 2 + withBal.length * 0.1;
+    };
+    let a = { txns: [] }, b = { txns: [] };
+    try { a = parseStatement(rows); } catch (e) { /* not RHB */ }
+    try { b = parseStatementGeneric(rows); } catch (e) { /* ignore */ }
+    const best = score(a) >= score(b) ? a : b;
+    return { ...best, reader: best === a ? 'rhb' : 'general' };
   }
 
   // Merge pdf.js text items into visual rows. items: [{str, x, y, page}]
@@ -465,7 +705,7 @@
     return 'other';
   }
 
-  const api = { groupRows, parseScreenshot, parseScreenshotEx, balanceBreaks, parseStatement, pdfItemsToRows, findDuplicates, guessCategory, normKey,
+  const api = { parseStatementGeneric, parseStatementAuto, groupRows, parseScreenshot, parseScreenshotEx, balanceBreaks, parseStatement, pdfItemsToRows, findDuplicates, guessCategory, normKey,
     DEFAULT_CATEGORIES, OLD_COLOURS, monthIndex, findDate, round2 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Parsers = api;

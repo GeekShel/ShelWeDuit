@@ -1,6 +1,6 @@
 # Spending Tracker
 
-A private spending tracker for RHB screenshots and PDF statements. It runs entirely in Chrome on your phone. Your transactions, screenshots and statements are encrypted with your PIN and never leave the phone. This repository only holds the empty app.
+A private spending tracker for bank screenshots and PDF statements. It runs entirely in Chrome on your phone. Your transactions, screenshots and statements are encrypted with your PIN and never leave the phone. This repository only holds the empty app.
 
 ## Put it online with GitHub Pages (one time)
 
@@ -18,9 +18,9 @@ A private spending tracker for RHB screenshots and PDF statements. It runs entir
 
 ## Using it
 
-- **Upload** screenshots from the RHB app or website (phone or computer), or PDF statements. Website screenshots show your balance, so they keep the balance bar exact, and the tracker checks every balance follows on from the one before it.
+- **Upload** screenshots from your banking app or online banking (phone or computer), or PDF statements. Screenshots that show a balance on each line, so they keep the balance bar exact, and the tracker checks every balance follows on from the one before it.
 - Pick a batch of screenshots in any order. They're sorted by file name (screenshot time), and a screenshot that starts mid-day takes its date from the one before.
-- **Other banks:** add an account for each bank (Settings → Accounts) and pick it when uploading, so balances never mix. Screenshots with dates like "30 Nov 2026", "30 Disember 2026" or 30/11/2026 and amounts in RM or MYR (with a minus sign, red/green colour, or DR/CR) are understood. PDF statements are RHB only for now.
+- **Other banks:** add an account for each bank (Settings → Accounts) and pick it when uploading, so balances never mix. Screenshots with dates like "30 Nov 2026", "30 Disember 2026" or 30/11/2026 and amounts in RM or MYR (with a minus sign, red/green colour, or DR/CR) are understood. PDF statements from other banks are read too (tested on sample Maybank, CIMB, Public Bank, Hong Leong, GXBank, AEON Bank and Ryt Bank layouts, plus RHB). Scanned statements can't be read yet.
 - **Pay cycle view:** Home can show a calendar month or salary to salary. Salary is spotted from PAYROLL/SALARY/GAJI, or tick "This is my salary" on any transaction.
 - **Balance alerts:** set a Warning limit (amber) and Critical limit (red) in Settings. The top bar and Home warn you whenever your balance drops below them.
 - Check what was read, fix anything wrong, and untick repeats (they are unticked for you), then **Save**.
