@@ -240,6 +240,7 @@
   }
 
   function lock() {
+    if (updateReady) { location.reload(); return; }
     KEY = null; S = null; ui.review = null;
     $$('.view').forEach((v) => { v.innerHTML = ''; });
     closeSheet();
@@ -1553,7 +1554,7 @@
       <h4>Danger zone</h4><div class="set">
         <div class="set-row"><div class="grow">Delete all data</div><button class="link" id="sWipe" style="color:var(--out)">Delete</button></div>
       </div>
-      <div class="credit"><b>ShelWeDuit</b> · Shall we duit? Track lah!<br>Created by ShelGeek</div>`);
+      <div class="credit"><b>ShelWeDuit</b> · Shall we duit? Track lah!<br>Created by ShelGeek<br><span class="tiny">Version ${VER}</span></div>`);
 
     const saveSettings = async () => { await saveState(); render(); };
     const limit = (id, key) => { $(id).onchange = (e) => { const n = parseFloat(e.target.value); st[key] = isFinite(n) && n > 0 ? P.round2(n) : 0;
@@ -1785,9 +1786,25 @@
   }
 
   /* ================= Start ================= */
+  const VER = `${self.SWD_VERSION || '?'}${self.SWD_DATE ? ' · ' + self.SWD_DATE : ''}`;
+  let updateReady = false;
   async function start() {
     buildKeypad();
-    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
+    $('#lockVer').textContent = `Version ${VER}`;
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+      const hadSW = !!navigator.serviceWorker.controller;
+      navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
+        // look for a new version every time the app is opened or brought back
+        reg.update().catch(() => {});
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+      }).catch(() => {});
+      // a new version took over: reload now if locked, otherwise as soon as the app locks
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadSW) return;
+        if (!KEY) location.reload();
+        else { updateReady = true; toast('A new version is ready. It will load next time the app locks.'); }
+      });
+    }
     try { META = await DB.get('meta', 'main'); } catch { META = null; }
     if (META) showLock('unlock', 'ShelWeDuit', 'Enter your PIN to open ShelWeDuit');
     else showLock('create', 'Welcome to ShelWeDuit', 'Choose a PIN of at least 6 digits. You will need it every time you open the app.');
