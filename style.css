@@ -60,7 +60,7 @@ button { cursor: pointer; }
 /* ---------- Lock screen ---------- */
 #lock {
   position: fixed; inset: 0; z-index: 50; background: linear-gradient(170deg, var(--navy) 0%, color-mix(in srgb, var(--navy) 55%, #000) 100%);
-  color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px;
+  color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: safe center; padding: 24px;
 }
 #lock h1 { font-size: 22px; margin: 8px 0 4px; font-weight: 650; }
 #lock p { margin: 0 0 22px; opacity: .8; text-align: center; max-width: 300px; font-size: 14px; }
@@ -254,8 +254,8 @@ input:focus, select:focus { border-color: var(--navy-2); box-shadow: 0 0 0 3px c
 @keyframes up { from { transform: translateY(100%); } }
 .sheet .grab { width: 40px; height: 5px; border-radius: 3px; background: var(--line); margin: 4px auto 10px; }
 .sheet h3 { margin: 4px 0 14px; font-size: 18px; }
-.sheet h4 { margin: 20px 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-2); }
-.sheet .set { background: var(--surface); border-radius: 14px; box-shadow: var(--shadow); padding: 4px 14px; }
+.sheet h4, .setpage h4 { margin: 20px 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-2); }
+.sheet .set, .setpage .set { background: var(--surface); border-radius: 14px; box-shadow: var(--shadow); padding: 4px 14px; }
 .set-row { display: flex; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .set-row:last-child { border-bottom: 0; }
 .set-row .grow { flex: 1; min-width: 0; }
@@ -404,3 +404,35 @@ h1, h2, h3, .balance-bar .val, .hero .big, .hero .in, .month-nav h1, #lock h1, .
 .acct-dot.all { width: auto; height: auto; border-radius: 0; font-weight: 800; color: var(--navy-2); }
 
 #lockVer { opacity: .75; font-size: 11px; }
+
+/* Settings as a full page */
+.setpage { position: fixed; inset: 0; z-index: 35; background: var(--bg); overflow: auto; animation: slidein .25s cubic-bezier(.2,.8,.2,1); }
+@keyframes slidein { from { transform: translateX(100%); } }
+.sp-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 8px; padding: calc(10px + env(safe-area-inset-top)) 12px 10px; background: var(--navy); color: var(--on-navy, #fff); }
+.sp-head h2 { margin: 0; font-size: 20px; }
+.sp-head .icon-btn { color: inherit; }
+.sp-body { max-width: 640px; margin: 0 auto; padding: 4px 16px calc(28px + env(safe-area-inset-bottom)); }
+/* Feature switches */
+.feat { cursor: pointer; }
+.soon { display: inline-block; font-size: 10.5px; font-weight: 800; color: var(--navy-2); background: color-mix(in srgb, var(--navy-2) 14%, transparent); border-radius: 6px; padding: 2px 6px; margin-left: 4px; vertical-align: 1px; }
+.switch { position: relative; width: 46px; height: 28px; flex: none; }
+.switch input { position: absolute; opacity: 0; inset: 0; margin: 0; padding: 0; width: 100%; max-width: none; height: 100%; cursor: pointer; }
+.switch i { position: absolute; inset: 0; border-radius: 14px; background: var(--line); transition: background .2s; pointer-events: none; }
+.switch i::after { content: ''; position: absolute; left: 3px; top: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .2s; }
+.switch input:checked + i { background: var(--navy-2); }
+.switch input:checked + i::after { transform: translateX(18px); }
+
+/* Update card on the PIN screen */
+#lock { overflow-y: auto; }
+.upd { order: -1; width: min(340px, calc(100vw - 32px)); margin: calc(8px + env(safe-area-inset-top)) 0 14px; background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.18); border-radius: 16px; padding: 12px 14px; color: #fff; text-align: left; animation: fade .3s; }
+.upd-h { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.upd-h b { font-size: 15px; }
+.upd-h span { font-size: 11.5px; opacity: .7; white-space: nowrap; }
+.upd ul { margin: 8px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.4; opacity: .92; }
+.upd li.more { list-style: none; margin-left: -18px; opacity: .7; }
+.upd p { margin: 6px 0 0; font-size: 13px; opacity: .85; }
+.upd-b { display: flex; gap: 8px; margin-top: 10px; }
+.upd-b button { flex: 1; border: 0; border-radius: 10px; padding: 10px; font: inherit; font-weight: 700; font-size: 14px; }
+.upd-b .later { background: rgba(255,255,255,.14); color: #fff; }
+.upd-b .now { background: var(--coin, #FFC83D); color: #12233F; }
+.upd-n { margin-top: 8px; font-size: 11.5px; opacity: .65; text-align: center; }

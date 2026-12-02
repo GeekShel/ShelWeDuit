@@ -164,6 +164,7 @@
     $('#lockTitle').textContent = title; $('#lockSub').textContent = sub;
     $('#restoreLink').classList.toggle('hidden', mode !== 'create');
     $('#lock').classList.remove('hidden');
+    Updater.show();
   }
 
   function throttleState() { try { return JSON.parse(localStorage.getItem('pinThrottle') || '{"n":0,"until":0}'); } catch { return { n: 0, until: 0 }; } }
@@ -240,7 +241,7 @@
   }
 
   function lock() {
-    if (updateReady) { location.reload(); return; }
+    closeSettings(); $$('.trainer').forEach((e) => e.remove()); Nav.reset();
     KEY = null; S = null; ui.review = null;
     $$('.view').forEach((v) => { v.innerHTML = ''; });
     closeSheet();
@@ -260,16 +261,45 @@
 
   /* ================= App shell ================= */
   function onUnlocked() {
-    $('#lock').classList.add('hidden');
+    $('#lock').classList.add('hidden'); $('#updCard').classList.add('hidden');
     $('#app').classList.remove('hidden');
     lastActive = Date.now();
     ui.anchor = null;
+    Nav.guard();
     render();
     setTimeout(warmUpOcr, 2500);
   }
 
+  /* ---------- Back button and swipe-back ----------
+     The phone's back gesture closes whatever is on top (a prompt, a sheet, the layout trainer, Settings),
+     then goes back through the tabs you visited. On Home, it asks for a second press before leaving the app. */
+  const Nav = (() => {
+    let guarded = false, exitArmed = 0; const tabs = [];
+    const guard = () => { if (!guarded && KEY) { history.pushState({ swd: 1 }, ''); guarded = true; } };
+    const closeTop = () => {
+      const sheets = $$('.sheet');
+      const prompt = sheets.filter((s) => +s.style.zIndex > 41).pop();
+      if (prompt) { const b = prompt.querySelector('[data-a="0"]'); if (b) b.click(); else { prompt.previousElementSibling && prompt.previousElementSibling.classList.contains('scrim') && prompt.previousElementSibling.remove(); prompt.remove(); } return true; }
+      const tr = $('.trainer'); if (tr) { const c = tr.querySelector('#trClose'); if (c) c.click(); else tr.remove(); return true; }
+      if (sheets.length) { closeSheet(); return true; }
+      if ($('#setPage')) { closeSettings(); return true; }
+      return false;
+    };
+    window.addEventListener('popstate', () => {
+      guarded = false;
+      if (!KEY) return; // locked: let the phone handle it
+      if (closeTop()) return guard();
+      if (tabs.length) { go(tabs.pop(), true); return guard(); }
+      if (ui.tab !== 'home') { go('home', true); return guard(); }
+      if (Date.now() - exitArmed < 2500) { history.back(); return; } // second press: leave the app
+      exitArmed = Date.now(); toast('Press back again to close ShelWeDuit.'); guard();
+    });
+    return { guard, tabs, reset: () => { tabs.length = 0; } };
+  })();
+
   $$('.tabbar button').forEach((b) => b.addEventListener('click', () => go(b.dataset.tab)));
-  function go(tab) {
+  function go(tab, fromBack) {
+    if (!fromBack && tab !== ui.tab) { Nav.tabs.push(ui.tab); if (Nav.tabs.length > 30) Nav.tabs.shift(); Nav.guard(); }
     ui.tab = tab;
     $$('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + tab));
@@ -1514,7 +1544,7 @@
       storage = `${(e.usage / 1048576).toFixed(1)} MB used${e.quota ? ` of about ${(e.quota / 1073741824).toFixed(1)} GB available` : ''}${p ? ' · protected from clean-up' : ''}`; } catch { storage = 'Unknown'; }
     const ocr = (() => { try { return localStorage.getItem('ocrReady') === '1'; } catch { return false; } })();
     const th = Theme.get();
-    openSheet(`<h3>Settings</h3>
+    showSettingsPage(`
       <h4>Balance alerts</h4><div class="set">
         <div class="set-row"><div class="grow small muted">Get an alert whenever your balance drops below these amounts.</div></div>
         <div class="set-row"><div class="grow"><span class="lvl warn">Warning limit</span><div class="tiny">Amber alert</div></div><input type="number" inputmode="decimal" id="sWarnL" value="${st.warnLimit || ''}" placeholder="MYR e.g. 1000"></div>
@@ -1530,6 +1560,10 @@
           <div class="row" style="margin-top:6px"><input type="number" inputmode="decimal" data-f="amt" placeholder="Starting balance" value="${a.start ? a.start.amount : ''}" style="flex:1;width:0"><input type="date" data-f="date" value="${a.start ? a.start.date : todayISO()}" style="flex:1;width:0"></div>
           <div class="row between" style="margin-top:4px"><span class="tiny">Starting balance is only used until a website screenshot or statement shows the real one.</span><button class="link" data-layouts="${a.id}" style="white-space:nowrap">Reading layouts ›</button></div></div>`).join('')}</div>
       <button class="btn block" id="sAddAcct" style="margin-top:8px">Add another account</button>
+      <h4>Features</h4><div class="set">
+        <div class="set-row"><div class="grow tiny">Turn extras on or off to keep the app as simple as you like.</div></div>
+        ${FEATURES.map((f) => `<label class="set-row feat"><div class="grow"><b>${esc(f.name)}</b>${f.soon ? ' <span class="soon">Coming soon</span>' : ''}<div class="tiny">${esc(f.desc)}</div></div><span class="switch"><input type="checkbox" data-feat="${f.id}" ${featureOn(f.id) ? 'checked' : ''}><i></i></span></label>`).join('')}
+      </div>
       <h4>Appearance</h4><div class="set">
         <div class="set-row" style="flex-wrap:wrap"><div class="grow" style="flex-basis:100%">Colour theme</div>
           <div class="swatches">${Object.entries(Theme.THEMES).map(([k, t]) => `<button class="swatch ${k === th.theme ? 'on' : ''}" data-theme="${k}" style="--c1:${t.a};--c2:${t.a2}" aria-label="${t.name}"><span></span><small>${t.name}</small></button>`).join('')}</div></div>
@@ -1573,6 +1607,11 @@
     }));
     $$('[data-layouts]').forEach((b) => b.onclick = () => openLayouts(b.dataset.layouts));
     $('#sAddAcct').onclick = async () => { if (await newAccount()) openSettings(); };
+    $$('[data-feat]').forEach((c) => c.onchange = async () => {
+      S.settings.features = { ...(S.settings.features || {}), [c.dataset.feat]: c.checked }; await saveState();
+      const f = FEATURES.find((x) => x.id === c.dataset.feat);
+      toast(`${f.name} ${c.checked ? 'on' : 'off'}${f.soon ? '. It will start like this when it arrives.' : '.'}`);
+    });
     $$('.swatch').forEach((b) => b.onclick = () => { Theme.set({ theme: b.dataset.theme }); $$('.swatch').forEach((x) => x.classList.toggle('on', x === b)); render(); });
     $('#sMode').onchange = (e) => { Theme.set({ mode: e.target.value }); render(); };
     $('#sLock').onchange = (e) => { st.autoLockMin = +e.target.value; saveSettings(); };
@@ -1605,7 +1644,7 @@
   }
 
   async function changePin() {
-    closeSheet();
+    closeSheet(); closeSettings();
     const newPin = await new Promise((res) => { lockResolver = res; showLock('change-new', 'Change PIN', 'Choose a new PIN of at least 6 digits'); });
     $('#lock').classList.remove('hidden'); lockMsg('Re-encrypting your data…'); busy = true;
     try {
@@ -1661,7 +1700,7 @@
       const man = JSON.parse(await zip.file('manifest.json').async('string'));
       if (man.format !== 'spending-tracker-backup') throw new Error('this is not a ShelWeDuit backup');
       if (S && !(await confirmBox('Restore this backup?', `Made ${new Date(man.created).toLocaleString('en-GB')}. Everything currently on this phone will be replaced.`, 'Restore'))) return;
-      closeSheet();
+      closeSheet(); closeSettings();
       const salt = unb64(man.salt); const verifier = unpack(unb64(man.verifier));
       let key = null;
       for (;;) {
@@ -1704,15 +1743,37 @@
     if (!pin) return;
     try { const k = await deriveKey(pin, META.salt, META.iter); await decrypt(k, META.verifier); } catch { return toast('Wrong PIN. Nothing was deleted.'); }
     await DB.clear('files'); await DB.clear('state'); await DB.clear('meta');
-    KEY = null; S = null; META = null; closeSheet();
+    KEY = null; S = null; META = null; closeSheet(); closeSettings();
     $('#app').classList.add('hidden');
     showLock('create', 'Welcome', 'Choose a PIN of at least 6 digits');
     toast('All data deleted.');
   }
 
   /* ================= Sheets, dialogs, toasts ================= */
+  // Settings is its own full-screen page; sheets and prompts can still open on top of it.
+  // Optional features you can switch on or off in Settings. Ones still being built are marked "Coming soon";
+  // your choice is kept, so they start the way you set them when they arrive.
+  const FEATURES = [
+    { id: 'budgets', name: 'Category budgets', desc: 'A monthly limit for each category, suggested from your usual spending.', on: true, soon: true },
+    { id: 'bills', name: 'Bill reminders', desc: 'Spots regular payments like loans and phone bills, and reminds you before they are due.', on: true, soon: true },
+    { id: 'recap', name: 'Monthly recap and missions', desc: 'A fun summary when your month or pay cycle ends, with missions, achievements and streaks.', on: false, soon: true },
+    { id: 'goals', name: 'Savings goals', desc: 'As many goals as you like, each linked to the account you save in.', on: true, soon: true },
+    { id: 'export', name: 'Export and tax helper', desc: 'Download your transactions as a spreadsheet, plus a yearly tax relief summary.', on: true, soon: true },
+  ];
+  const featureOn = (id) => { const f = FEATURES.find((x) => x.id === id); const v = (S.settings.features || {})[id]; return v === undefined ? !!(f && f.on) : !!v; };
+  function showSettingsPage(html) {
+    let el = $('#setPage'); const fresh = !el;
+    if (fresh) { el = document.createElement('div'); el.id = 'setPage'; el.className = 'setpage'; el.setAttribute('role', 'dialog'); document.body.appendChild(el); }
+    const y = el.scrollTop;
+    el.innerHTML = `<div class="sp-head"><button class="icon-btn" id="spBack" aria-label="Back"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button><h2>Settings</h2></div><div class="sp-body">${html}</div>`;
+    el.scrollTop = fresh ? 0 : y;
+    $('#spBack').onclick = closeSettings;
+    if (fresh) Nav.guard();
+    return el;
+  }
+  function closeSettings() { const el = $('#setPage'); if (el) el.remove(); }
   function openSheet(html) {
-    closeSheet();
+    closeSheet(); Nav.guard();
     const scrim = document.createElement('div'); scrim.className = 'scrim'; scrim.onclick = closeSheet;
     const sh = document.createElement('div'); sh.className = 'sheet'; sh.setAttribute('role', 'dialog'); sh.innerHTML = '<div class="grab"></div><button class="close" aria-label="Close">✕</button>' + html;
     sh.querySelector('.close').onclick = closeSheet;
@@ -1785,25 +1846,62 @@
     document.body.appendChild(t); toastTimer = setTimeout(() => t.remove(), 3800);
   }
 
+  /* ---------- Optional updates ----------
+     A new version downloads in the background but only takes over when you tap "Update now" on the PIN screen.
+     The card shows what's new (from changes.json) for every version newer than the one on this phone. */
+  const Updater = (() => {
+    let reg = null, waiting = null, newVer = null, notes = [], accepted = false, dismissed = false;
+    const cmp = (x, y) => { const p = (v) => String(v).split('.').map(Number); const A = p(x), B = p(y);
+      for (let i = 0; i < Math.max(A.length, B.length); i++) { const d = (A[i] || 0) - (B[i] || 0); if (d) return d; } return 0; };
+    const ask = (w, what) => new Promise((res) => { const ch = new MessageChannel(); ch.port1.onmessage = (e) => res(e.data); w.postMessage(what, [ch.port2]); setTimeout(() => res(null), 3000); });
+    const askVersion = (w) => ask(w, 'version');
+    async function offer(w) {
+      const v = await askVersion(w);
+      if (!v) return;
+      // this phone already loaded these files (coming from an older updater): switch quietly
+      if (cmp(v, self.SWD_VERSION) <= 0) { accepted = true; w.postMessage('update-now'); return; }
+      waiting = w; newVer = v;
+      try {
+        const j = await ask(w, 'changes');
+        notes = j.releases.filter((r) => cmp(r.version, self.SWD_VERSION) > 0 && cmp(r.version, v) <= 0);
+      } catch { notes = []; }
+      show();
+    }
+    function show() {
+      const el = $('#updCard');
+      if (!el || !waiting || dismissed || KEY || lockMode !== 'unlock') { el && el.classList.add('hidden'); return; }
+      const lines = notes.flatMap((r) => r.notes);
+      el.innerHTML = `<div class="upd-h"><b>Version ${esc(newVer)} is ready</b><span>You have ${esc(self.SWD_VERSION)}</span></div>
+        ${lines.length ? `<ul>${lines.slice(0, 4).map((n) => `<li>${esc(n)}</li>`).join('')}${lines.length > 4 ? `<li class="more">and ${lines.length - 4} more</li>` : ''}</ul>` : '<p>Fixes and improvements.</p>'}
+        <div class="upd-b"><button class="later" id="updLater">Later</button><button class="now" id="updNow">Update now</button></div>
+        <div class="upd-n">Your data stays as it is either way.</div>`;
+      el.classList.remove('hidden');
+      $('#updNow').onclick = () => { accepted = true; $('#updNow').textContent = 'Updating…'; waiting.postMessage('update-now'); setTimeout(() => location.reload(), 4000); };
+      $('#updLater').onclick = () => { dismissed = true; el.classList.add('hidden'); };
+    }
+    function start() {
+      navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => {
+        reg = r;
+        const watch = (w) => w.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) offer(w); });
+        if (r.waiting && navigator.serviceWorker.controller) offer(r.waiting);
+        if (r.installing) watch(r.installing);
+        r.addEventListener('updatefound', () => r.installing && watch(r.installing));
+        // look for a new version every time the app is opened or brought back
+        r.update().catch(() => {});
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) r.update().catch(() => {}); });
+      }).catch(() => {});
+      navigator.serviceWorker.addEventListener('controllerchange', () => { if (accepted) location.reload(); });
+    }
+    return { start, show, get reg() { return reg; } };
+  })();
+
   /* ================= Start ================= */
   const VER = `${self.SWD_VERSION || '?'}${self.SWD_DATE ? ' · ' + self.SWD_DATE : ''}`;
-  let updateReady = false;
   async function start() {
     buildKeypad();
     $('#lockVer').textContent = `Version ${VER}`;
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-      const hadSW = !!navigator.serviceWorker.controller;
-      navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
-        // look for a new version every time the app is opened or brought back
-        reg.update().catch(() => {});
-        document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
-      }).catch(() => {});
-      // a new version took over: reload now if locked, otherwise as soon as the app locks
-      navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (!hadSW) return;
-        if (!KEY) location.reload();
-        else { updateReady = true; toast('A new version is ready. It will load next time the app locks.'); }
-      });
+      Updater.start();
     }
     try { META = await DB.get('meta', 'main'); } catch { META = null; }
     if (META) showLock('unlock', 'ShelWeDuit', 'Enter your PIN to open ShelWeDuit');
