@@ -1,4 +1,6 @@
-# Spending Tracker
+# ShelWeDuit
+
+*Shall we duit? Track lah!*
 
 A private spending tracker for bank screenshots and PDF statements. It runs entirely in Chrome on your phone. Your transactions, screenshots and statements are encrypted with your PIN and never leave the phone. This repository only holds the empty app.
 
@@ -28,7 +30,7 @@ A private spending tracker for bank screenshots and PDF statements. It runs enti
 - **Back up** weekly from Settings. The backup zip is encrypted with your PIN. Keep it somewhere safe, such as Google Drive.
 - If you forget your PIN, the data can't be recovered. Restore from a backup instead.
 
-Created by ShelGeek.
+ShelWeDuit · Created by ShelGeek.
 
 ## Updating
 

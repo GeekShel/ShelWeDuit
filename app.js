@@ -1,4 +1,4 @@
-/* Spending Tracker — everything runs on this phone. Data is encrypted with a key made from your PIN. */
+/* ShelWeDuit — everything runs on this phone. Data is encrypted with a key made from your PIN. */
 (() => {
   'use strict';
   const P = window.Parsers;
@@ -67,6 +67,7 @@
   /* ================= Colour themes ================= */
   const Theme = (() => {
     const THEMES = {
+      duit: { name: 'ShelWeDuit', a: '#12233F', a2: '#0B7A6E', da: '#0E1B31', da2: '#2CC4B3' },
       navy: { name: 'Navy', a: '#1b3a6b', a2: '#2a5299', da: '#1e3a66', da2: '#6b9cf0' },
       ocean: { name: 'Ocean', a: '#075985', a2: '#0284c7', da: '#0c4a6e', da2: '#38bdf8' },
       teal: { name: 'Teal', a: '#0f5f55', a2: '#0d9488', da: '#134e48', da2: '#2dd4bf' },
@@ -77,14 +78,15 @@
       graphite: { name: 'Graphite', a: '#27303f', a2: '#4b5563', da: '#262b36', da2: '#9ca3af' },
     };
     const mq = matchMedia('(prefers-color-scheme: dark)');
-    const get = () => { try { return { theme: localStorage.getItem('theme') || 'navy', mode: localStorage.getItem('mode') || 'auto' }; } catch { return { theme: 'navy', mode: 'auto' }; } };
+    const get = () => { try { return { theme: localStorage.getItem('theme') || 'duit', mode: localStorage.getItem('mode') || 'auto' }; } catch { return { theme: 'duit', mode: 'auto' }; } };
     function apply() {
-      const { theme, mode } = get(); const t = THEMES[theme] || THEMES.navy;
+      const { theme, mode } = get(); const t = THEMES[theme] || THEMES.duit;
       const dark = mode === 'dark' || (mode === 'auto' && mq.matches);
       const r = document.documentElement;
       r.dataset.mode = dark ? 'dark' : 'light';
       r.style.setProperty('--navy', dark ? t.da : t.a);
       r.style.setProperty('--navy-2', dark ? t.da2 : t.a2);
+      r.style.setProperty('--on-accent', dark ? '#0C182D' : '#FFFFFF');
       const m = document.querySelector('meta[name=theme-color]'); if (m) m.content = dark ? t.da : t.a;
     }
     function set(patch) { try { if (patch.theme) localStorage.setItem('theme', patch.theme); if (patch.mode) localStorage.setItem('mode', patch.mode); } catch { /* ignore */ } apply(); }
@@ -92,6 +94,16 @@
     apply();
     return { THEMES, get, set, apply };
   })();
+
+  /* The coin mascot: happy when things look good, worried below a limit, cheering after a save. */
+  function coinSVG(mood, size = 46) {
+    const face = mood === 'worried'
+      ? '<circle cx="38" cy="47" r="5" fill="#12233F"/><circle cx="62" cy="47" r="5" fill="#12233F"/><path d="M30 37 L44 40 M70 37 L56 40" stroke="#12233F" stroke-width="3.5" stroke-linecap="round"/><path d="M38 68 Q50 60 62 68" fill="none" stroke="#12233F" stroke-width="4" stroke-linecap="round"/><path d="M82 30 Q88 40 82 44 Q76 40 82 30 Z" fill="#5BC0EB"/>'
+      : mood === 'cheer'
+        ? '<path d="M33 46 Q38 40 43 46" fill="none" stroke="#12233F" stroke-width="4" stroke-linecap="round"/><path d="M57 46 Q62 40 67 46" fill="none" stroke="#12233F" stroke-width="4" stroke-linecap="round"/><path d="M34 60 Q50 78 66 60 Z" fill="#12233F"/>'
+        : '<path d="M32 46 Q37 40 42 46" fill="none" stroke="#12233F" stroke-width="5" stroke-linecap="round"/><path d="M58 46 Q63 40 68 46" fill="none" stroke="#12233F" stroke-width="5" stroke-linecap="round"/><path d="M34 60 Q50 76 66 60" fill="none" stroke="#12233F" stroke-width="5" stroke-linecap="round"/>';
+    return `<svg class="coin" width="${size}" height="${size}" viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="52" r="40" fill="#FFC83D" stroke="#E7A21A" stroke-width="5"/>${face}</svg>`;
+  }
 
   /* ================= State ================= */
   let KEY = null;      // AES key, only in memory while unlocked
@@ -207,7 +219,7 @@
     await saveState();
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     onUnlocked();
-    toast('All set. Your data is encrypted with your PIN.', true);
+    toast('All set! Your data is locked with your PIN and stays on this phone.', true);
   }
 
   function migrate() {
@@ -230,7 +242,7 @@
     $$('.view').forEach((v) => { v.innerHTML = ''; });
     closeSheet();
     $('#app').classList.add('hidden');
-    showLock('unlock', 'Spending Tracker', 'Enter your PIN');
+    showLock('unlock', 'ShelWeDuit', 'Enter your PIN to open ShelWeDuit');
   }
 
   /* Auto-lock after inactivity, or when the app has been in the background too long. */
@@ -349,11 +361,12 @@
     const b = computeBalance();
     const el = $('#balVal'); const badge = $('#balBadge');
     if (!b) {
-      el.textContent = '—'; badge.className = 'bal-badge hidden';
+      el.textContent = '—'; badge.className = 'bal-badge hidden'; $('#balCoin').innerHTML = coinSVG('happy', 46);
       $('#balSub').textContent = S.txns.length ? 'Set a starting balance in Settings' : 'Upload a screenshot or statement to begin'; return;
     }
     animateNumber(el, shownBal ?? b.value, b.value, fmt); shownBal = b.value;
     const lvl = alertLevel(b.value);
+    $('#balCoin').innerHTML = coinSVG(lvl ? 'worried' : 'happy', 46);
     badge.className = 'bal-badge ' + (lvl || 'hidden');
     badge.textContent = lvl === 'crit' ? 'Below critical limit' : lvl === 'warn' ? 'Below warning limit' : '';
     $('#balSub').textContent = b.multi
@@ -429,8 +442,8 @@
     const { warnLimit: wl, critLimit: cl } = S.settings;
     let banners = '';
     const lvl = bal && alertLevel(bal.value);
-    if (lvl === 'crit') banners += `<div class="banner over">🔴 <div><b>Balance below your critical limit</b><br>${fmt(bal.value)} is ${fmt(cl - bal.value)} under ${fmt0(cl)}.</div></div>`;
-    else if (lvl === 'warn') banners += `<div class="banner warn">🟠 <div><b>Balance below your warning limit</b><br>${fmt(bal.value)} is ${fmt(wl - bal.value)} under ${fmt0(wl)}.</div></div>`;
+    if (lvl === 'crit') banners += `<div class="banner over">${coinSVG('worried', 40)}<div><b>Careful! Balance below your critical limit</b><br>${fmt(bal.value)} is ${fmt(cl - bal.value)} under ${fmt0(cl)}.</div></div>`;
+    else if (lvl === 'warn') banners += `<div class="banner warn">${coinSVG('worried', 40)}<div><b>Steady lah! Balance below your warning limit</b><br>${fmt(bal.value)} is ${fmt(wl - bal.value)} under ${fmt0(wl)}.</div></div>`;
     if (cycle && !salaryDates().length) banners += `<div class="banner info">💡 <div>No salary found yet, so cycles start on day ${payDay()} of each month. Change it in Settings, or mark a transaction as salary.</div></div>`;
     const days = S.settings.backupDays;
     if (S.txns.length && Date.now() - (S.settings.lastBackup || 0) > days * 86400000) {
@@ -844,9 +857,9 @@
       await saveState();
       ui.review = null;
       busy = false;
-      toast(`Saved ${added} transaction${added === 1 ? '' : 's'}.`, true);
+      toast(`Nice, all saved! ${added} transaction${added === 1 ? '' : 's'} added.`, true);
       const b = computeBalance(); const lvl = b && alertLevel(b.value);
-      if (lvl) setTimeout(() => toast(lvl === 'crit' ? `🔴 Balance ${fmt(b.value)} is below your critical limit.` : `🟠 Balance ${fmt(b.value)} is below your warning limit.`), 2600);
+      if (lvl) setTimeout(() => toast(lvl === 'crit' ? `Careful! Balance ${fmt(b.value)} is below your critical limit.` : `Steady lah, balance ${fmt(b.value)} is below your warning limit.`), 2600);
       ui.anchor = null;
       go('home');
     } catch (e) {
@@ -1358,7 +1371,7 @@
       <h4>Danger zone</h4><div class="set">
         <div class="set-row"><div class="grow">Delete all data</div><button class="link" id="sWipe" style="color:var(--out)">Delete</button></div>
       </div>
-      <div class="credit">Spending Tracker · Created by ShelGeek</div>`);
+      <div class="credit"><b>ShelWeDuit</b> · Shall we duit? Track lah!<br>Created by ShelGeek</div>`);
 
     const saveSettings = async () => { await saveState(); render(); };
     const limit = (id, key) => { $(id).onchange = (e) => { const n = parseFloat(e.target.value); st[key] = isFinite(n) && n > 0 ? P.round2(n) : 0;
@@ -1452,9 +1465,9 @@
     zip.file('state.enc', pack(stateRec));
     zip.file('manifest.json', JSON.stringify({ format: 'spending-tracker-backup', v: 1, created: new Date().toISOString(),
       salt: b64(META.salt), iter: META.iter, pinLen: META.pinLen, verifier: b64(pack(META.verifier)), files: filesIndex }, null, 1));
-    zip.file('README.txt', 'Encrypted backup from Spending Tracker. Restore it in the app (Settings > Restore) with the PIN that was in use when it was made.');
+    zip.file('README.txt', 'Encrypted backup from ShelWeDuit. Restore it in the app (Settings > Restore) with the PIN that was in use when it was made.');
     const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
-    download(blob, `spending-backup-${todayISO()}.zip`);
+    download(blob, `shelweduit-backup-${todayISO()}.zip`);
     render();
     toast('Backup saved to your Downloads. Keep it somewhere safe, like Google Drive.', true);
   }
@@ -1464,7 +1477,7 @@
     try {
       const zip = await JSZip.loadAsync(file);
       const man = JSON.parse(await zip.file('manifest.json').async('string'));
-      if (man.format !== 'spending-tracker-backup') throw new Error('this is not a Spending Tracker backup');
+      if (man.format !== 'spending-tracker-backup') throw new Error('this is not a ShelWeDuit backup');
       if (S && !(await confirmBox('Restore this backup?', `Made ${new Date(man.created).toLocaleString('en-GB')}. Everything currently on this phone will be replaced.`, 'Restore'))) return;
       closeSheet();
       const salt = unb64(man.salt); const verifier = unpack(unb64(man.verifier));
@@ -1489,7 +1502,7 @@
       onUnlocked(); toast('Backup restored. Your PIN is now the one from the backup.', true);
     } catch (err) {
       console.error(err); toast('Could not restore: ' + (err.message || err));
-      if (!KEY) showLock(META ? 'unlock' : 'create', 'Spending Tracker', META ? 'Enter your PIN' : 'Choose a PIN of at least 6 digits');
+      if (!KEY) showLock(META ? 'unlock' : 'create', 'ShelWeDuit', META ? 'Enter your PIN' : 'Choose a PIN of at least 6 digits');
     }
   });
   $('#restoreLink').addEventListener('click', () => $('#restoreInput').click());
@@ -1500,7 +1513,7 @@
     toast('Preparing the zip…');
     const zip = new JSZip();
     for (const f of S.files) zip.file(`${f.path}/${f.name}`, await fileBlob(f.id));
-    download(await zip.generateAsync({ type: 'blob', compression: 'STORE' }), `spending-files-${todayISO()}.zip`);
+    download(await zip.generateAsync({ type: 'blob', compression: 'STORE' }), `shelweduit-files-${todayISO()}.zip`);
   }
 
   async function wipe() {
@@ -1562,8 +1575,8 @@
     buildKeypad();
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
     try { META = await DB.get('meta', 'main'); } catch { META = null; }
-    if (META) showLock('unlock', 'Spending Tracker', 'Enter your PIN');
-    else showLock('create', 'Welcome', 'Choose a PIN of at least 6 digits. You will need it every time you open the tracker.');
+    if (META) showLock('unlock', 'ShelWeDuit', 'Enter your PIN to open ShelWeDuit');
+    else showLock('create', 'Welcome to ShelWeDuit', 'Choose a PIN of at least 6 digits. You will need it every time you open the app.');
   }
   if (location.hostname === 'localhost') window.__tracker = { get S() { return S; }, readFiles, computeBalance };
   start();

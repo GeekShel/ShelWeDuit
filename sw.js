@@ -1,5 +1,5 @@
 /* Keeps the tracker working offline. Your data is never sent anywhere: this only stores the app's own files. */
-const VERSION = 'v6';
+const VERSION = 'v7';
 const APP = 'app-' + VERSION;
 const CDN = 'cdn-v1';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'parser.js', 'manifest.webmanifest',
@@ -16,8 +16,8 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  // The screenshot reader (downloaded once from jsDelivr), then kept for offline use.
-  if (url.hostname === 'cdn.jsdelivr.net') {
+  // The screenshot reader and the app's fonts are downloaded once, then kept for offline use.
+  if (url.hostname === 'cdn.jsdelivr.net' || url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com') {
     e.respondWith(caches.open(CDN).then(async (c) => {
       const hit = await c.match(req, { ignoreVary: true });
       if (hit) return hit;

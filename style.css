@@ -1,5 +1,5 @@
 :root {
-  --bg: #f4f6fa;
+  --bg: #f3f8f7;
   --surface: #ffffff;
   --surface-2: #eef2f8;
   --line: #e1e6ee;
@@ -20,7 +20,7 @@
   --red-bg: #fde8e8;
   --green-bg: #e3f5ea;
   --shadow: 0 1px 2px rgba(20, 32, 46, .06), 0 4px 16px rgba(20, 32, 46, .06);
-  --radius: 16px;
+  --radius: 20px;
   --tabbar: 64px;
   color-scheme: light;
 }
@@ -48,7 +48,7 @@
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; height: 100%; }
 body {
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: 'Nunito', system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   background: var(--bg); color: var(--text); font-size: 15px; line-height: 1.4;
   overscroll-behavior-y: contain;
 }
@@ -64,15 +64,15 @@ button { cursor: pointer; }
 }
 #lock h1 { font-size: 22px; margin: 8px 0 4px; font-weight: 650; }
 #lock p { margin: 0 0 22px; opacity: .8; text-align: center; max-width: 300px; font-size: 14px; }
-.lock-logo { width: 64px; height: 64px; border-radius: 18px; background: rgba(255,255,255,.12); display: grid; place-items: center; }
+.lock-logo { display: grid; place-items: center; margin-bottom: 4px; }
 .dots { display: flex; gap: 12px; margin-bottom: 26px; min-height: 16px; }
 .dots span { width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(255,255,255,.7); transition: background .15s, transform .15s; }
-.dots span.on { background: #fff; transform: scale(1.1); }
+.dots span.on { background: #FFC83D; border-color: #FFC83D; transform: scale(1.1); }
 .shake { animation: shake .4s; }
 @keyframes shake { 20%, 60% { transform: translateX(-10px); } 40%, 80% { transform: translateX(10px); } }
 .keypad { display: grid; grid-template-columns: repeat(3, 76px); gap: 14px; }
 .keypad button {
-  height: 76px; border-radius: 50%; border: 0; background: rgba(255,255,255,.12); color: #fff; font-size: 28px; font-weight: 500;
+  height: 72px; border-radius: 24px; font-family: 'Fredoka', 'Nunito', sans-serif; border: 0; background: rgba(255,255,255,.12); color: #fff; font-size: 28px; font-weight: 500;
   transition: background .1s, transform .1s;
 }
 .keypad button:active { background: rgba(255,255,255,.28); transform: scale(.94); }
@@ -124,7 +124,7 @@ main { padding: 14px 14px 0; max-width: 640px; margin: 0 auto; }
 
 /* ---------- Buttons & inputs ---------- */
 .btn { border: 0; border-radius: 12px; padding: 12px 16px; font-weight: 600; background: var(--surface-2); color: var(--text); }
-.btn.primary { background: var(--navy); color: #fff; }
+.btn.primary { background: var(--navy-2); color: var(--on-accent, #fff); }
 .btn.danger { background: var(--red-bg); color: var(--out); }
 .btn.block { width: 100%; }
 .btn:disabled { opacity: .5; }
@@ -296,7 +296,7 @@ input:focus, select:focus { border-color: var(--navy-2); box-shadow: 0 0 0 3px c
 @keyframes pulse { 50% { opacity: .75; } }
 .seg { display: flex; background: var(--surface); box-shadow: var(--shadow); border-radius: 12px; padding: 4px; margin-bottom: 12px; }
 .seg button { flex: 1; border: 0; background: none; padding: 9px; border-radius: 9px; font-weight: 650; color: var(--text-2); transition: background .2s, color .2s; }
-.seg button.on { background: var(--navy); color: #fff; }
+.seg button.on { background: var(--navy-2); color: var(--on-accent, #fff); }
 .lvl { font-weight: 700; font-size: 12.5px; padding: 1px 8px; border-radius: 20px; display: inline-block; }
 .lvl.warn { background: var(--amber-bg); color: color-mix(in srgb, var(--amber-line) 75%, var(--text)); }
 .lvl.crit { background: var(--red-bg); color: var(--out); }
@@ -379,3 +379,14 @@ input:focus, select:focus { border-color: var(--navy-2); box-shadow: 0 0 0 3px c
 .file-row select { width: auto; max-width: 140px; padding: 6px; font-size: 12.5px; }
 .file-row .grow { flex: 1; min-width: 0; }
 .file-row .link { border: 0; background: none; color: var(--navy-2); font-weight: 650; }
+
+/* ---------- ShelWeDuit brand ---------- */
+h1, h2, h3, .balance-bar .val, .hero .big, .hero .in, .month-nav h1, #lock h1, .tr-head b, .keypad button, .amt, .dh-top > span:first-child { font-family: 'Fredoka', 'Nunito', sans-serif; }
+#lock h1 { font-size: 28px; font-weight: 700; letter-spacing: -.3px; }
+.keypad [data-k=ok] { background: #12A594; color: #12233F; font-weight: 700; }
+.bal-coin { flex: none; width: 46px; height: 46px; display: grid; place-items: center; animation: bob 3s ease-in-out infinite; }
+@keyframes bob { 50% { transform: translateY(-2px) rotate(-4deg); } }
+.banner .coin { flex: none; margin-top: -4px; }
+.balance-bar { border-radius: 0 0 24px 24px; }
+.card { border-radius: 22px; }
+.lock-credit { color: #9FB0CB; }
