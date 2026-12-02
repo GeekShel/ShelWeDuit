@@ -236,6 +236,7 @@
       else if (P.OLD_COLOURS[c.id] && have.color.toLowerCase() === P.OLD_COLOURS[c.id]) have.color = c.color; // brighter colours, unless you changed them
     }
     applyTransfers();
+    ui.txFilter.acct = focusAcct();
   }
 
   function lock() {
@@ -289,6 +290,13 @@
   const order2 = order;
   const effect = (t) => (t.dir === 'in' ? t.amount : -t.amount);
   const acctOf = (id) => S.accounts.find((a) => a.id === id) || S.accounts[0];
+  // Which bank the app is showing: '' for all banks, or one account's id.
+  const focusAcct = () => (S.settings.focus && S.accounts.some((a) => a.id === S.settings.focus) ? S.settings.focus : '');
+  const inFocus = (t) => { const f = focusAcct(); return !f || (t.accountId || S.accounts[0].id) === f; };
+  const ACCT_COLOURS = ['#0B7A6E', '#D97706', '#6366F1', '#E4572E', '#0EA5E9', '#A855F7', '#DB2777', '#65A30D'];
+  const acctColour = (id) => ACCT_COLOURS[Math.max(0, S.accounts.findIndex((a) => a.id === id)) % ACCT_COLOURS.length];
+  const acctShort = (a) => a.bank || a.name;
+  const acctChip = (id) => `<span class="acct-chip" style="--c:${acctColour(id)}">${esc(acctShort(acctOf(id)))}</span>`;
   function addDays(iso, n) { const [y, m, d] = iso.split('-').map(Number); const dt = new Date(y, m - 1, d + n); return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`; }
   const dayGap = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
   const shortDate = (iso) => { const [y, m, d] = iso.split('-').map(Number); return `${d} ${MONTHS[m - 1].slice(0, 3)}`; };
@@ -302,7 +310,7 @@
     if (a && (!sb || a.date >= sb.date)) { base = a.balance; baseDate = a.date; source = 'bank'; }
     else if (sb) { base = sb.amount; baseDate = sb.date; source = 'start'; }
     else return null;
-    const after = tx.filter((t) => t.date > baseDate);
+    const after = tx.filter((t) => t.date > baseDate || (t.mirror && t.date === baseDate));
     // A long gap with no entries after the known balance would make adding newer spending guesswork.
     if (after.length && dayGap(baseDate, after[0].date) > 7) {
       return { acc, value: P.round2(base), asOf: baseDate, estimated: false, source, stale: true };
@@ -358,28 +366,56 @@
   }
 
   let shownBal = null;
+  function shownBalance() {
+    const f = focusAcct();
+    if (!f) return computeBalance();
+    const b = accountBalance(acctOf(f));
+    return b ? { ...b, focus: true } : null;
+  }
   function renderBalance() {
-    const b = computeBalance();
+    const b = shownBalance();
     const el = $('#balVal'); const badge = $('#balBadge');
+    if (!b && focusAcct()) {
+      el.textContent = '—'; badge.className = 'bal-badge hidden'; $('#balCoin').innerHTML = coinSVG('happy', 46);
+      $('#balSub').textContent = `${acctOf(focusAcct()).name}: no balance yet · tap to switch`; return;
+    }
     if (!b) {
       el.textContent = '—'; badge.className = 'bal-badge hidden'; $('#balCoin').innerHTML = coinSVG('happy', 46);
       $('#balSub').textContent = S.txns.length ? 'Set a starting balance in Settings' : 'Upload a screenshot or statement to begin'; return;
     }
     animateNumber(el, shownBal ?? b.value, b.value, fmt); shownBal = b.value;
-    const lvl = alertLevel(b.value);
+    const tot = b.focus ? computeBalance() : b;
+    const lvl = tot && alertLevel(tot.value);
     $('#balCoin').innerHTML = coinSVG(lvl ? 'worried' : 'happy', 46);
     badge.className = 'bal-badge ' + (lvl || 'hidden');
-    badge.textContent = lvl === 'crit' ? 'Below critical limit' : lvl === 'warn' ? 'Below warning limit' : '';
-    $('#balSub').textContent = b.multi
-      ? `Total of ${b.parts.length} account${b.parts.length === 1 ? '' : 's'} · tap for details`
+    badge.textContent = (b.focus ? 'Total ' : '') + (lvl === 'crit' ? 'below critical limit' : lvl === 'warn' ? 'below warning limit' : '');
+    if (!b.focus) badge.textContent = badge.textContent.replace(/^b/, 'B');
+    $('#balSub').textContent = b.focus
+      ? `${acctOf(focusAcct()).name} · as of ${niceDate(b.asOf)} · tap to switch`
+      : b.multi
+      ? `All banks (${b.parts.length}) · tap for details or to switch`
       : b.stale ? `As of ${niceDate(b.asOf)}. Add a website screenshot or a starting balance to bring it up to date.`
         : `As of ${niceDate(b.asOf)}` + (b.estimated ? ' · worked out from your entries' : b.source === 'start' ? ' · your starting balance' : ' · from your bank');
   }
   $('#balTap').addEventListener('click', () => {
     if (!S) return;
+    const f = focusAcct(); const tot = computeBalance();
     const parts = S.accounts.map((a) => accountBalance(a) || { acc: a });
-    openSheet(`<h3>Balances</h3><div class="set">${parts.map((p) => `<div class="set-row"><div class="grow"><b>${esc(p.acc.name)}</b><div class="tiny">${p.value == null ? 'No balance yet. Add a website screenshot or a starting balance.' : `As of ${niceDate(p.asOf)}${p.stale ? ' · out of date' : p.estimated ? ' · worked out' : ' · from the bank'}`}</div></div><div class="num">${p.value == null ? '—' : fmt(p.value)}</div></div>`).join('')}</div>
-      ${S.settings.warnLimit || S.settings.critLimit ? `<p class="tiny" style="margin-top:12px">Alerts: warning below ${fmt(S.settings.warnLimit || 0)}, critical below ${fmt(S.settings.critLimit || 0)}.</p>` : ''}`);
+    const row = (id, title, sub, val, colour) => `<button class="set-row focus-row ${f === id ? 'on' : ''}" data-focus="${id}">
+      ${colour ? `<span class="acct-dot" style="background:${colour}"></span>` : '<span class="acct-dot all">≡</span>'}
+      <div class="grow" style="text-align:left"><b>${esc(title)}</b><div class="tiny">${sub}</div></div>
+      <div class="num"><b>${val}</b></div><span class="tick">${f === id ? '✓' : ''}</span></button>`;
+    openSheet(`<h3>Balances</h3><p class="tiny" style="margin:-4px 0 10px">Tap one to show just that bank across the app, or All banks to see everything together.</p>
+      <div class="set">${S.accounts.length > 1 ? row('', 'All banks', `${parts.filter((p) => p.value != null).length} of ${S.accounts.length} with a balance`, tot ? fmt(tot.value) : '—', null) : ''}
+      ${parts.map((p) => row(p.acc.id, p.acc.name + (p.acc.bank && p.acc.bank !== p.acc.name ? ` · ${p.acc.bank}` : ''),
+        p.value == null ? 'No balance yet. Add a website screenshot or a starting balance.' : `As of ${niceDate(p.asOf)}${p.stale ? ' · out of date' : p.estimated ? ' · worked out from your entries' : ''}`,
+        p.value == null ? '—' : fmt(p.value), acctColour(p.acc.id))).join('')}</div>
+      ${S.settings.warnLimit || S.settings.critLimit ? `<p class="tiny" style="margin-top:12px">Alerts (on the total of all banks): warning below ${fmt(S.settings.warnLimit || 0)}, critical below ${fmt(S.settings.critLimit || 0)}.</p>` : ''}`);
+    $$('.focus-row').forEach((b) => b.onclick = async () => {
+      S.settings.focus = b.dataset.focus; ui.txFilter.acct = b.dataset.focus; ui.anchor = null;
+      await saveState(); closeSheet(); render();
+      toast(b.dataset.focus ? `Showing ${acctOf(b.dataset.focus).name} only.` : 'Showing all banks.');
+    });
   });
   function animateNumber(el, from, to, f) {
     if (reduceMotion || from === to) { el.textContent = f(to); return; }
@@ -391,7 +427,7 @@
   /* ================= Periods: calendar month or pay cycle ================= */
   // A move between your own accounts is money out of one and money in to the other, so it's left out of combined totals.
   const counts = (t) => t.dir === 'out' && !t.internal && catById(t.category).counts !== false;
-  const isIn = (t) => t.dir === 'in' && !t.internal;
+  const isIn = (t) => t.dir === 'in' && (!t.internal || !!focusAcct());
   // Both sides of a transfer between your own accounts go in the Inter-bank transfers category; the old one is kept to put back.
   function markTransfer(t, pairId, mode) {
     if (t.category !== 'interbank') t.prevCategory = t.category;
@@ -402,12 +438,29 @@
     if (t.category === 'interbank') t.category = t.prevCategory && t.prevCategory !== 'interbank' ? t.prevCategory : (t.dir === 'in' ? 'income' : 'transfers');
     delete t.prevCategory; delete t.internal; delete t.pair;
   }
+  // An entry added to the other bank to match a transfer you marked, until that bank's own entry is uploaded.
+  function makeMirror(t, accId) {
+    const m = { id: uid(), date: t.date, desc: t.desc, detail: 'Added to match the transfer', amount: t.amount, dir: t.dir === 'out' ? 'in' : 'out',
+      balance: null, category: 'interbank', accountId: accId, serial: '', seq: 1e6, fileId: null, source: 'match', addedAt: Date.now(),
+      mirror: true, internal: true, internalMode: 'manual', pair: t.id };
+    S.txns.push(m); return m;
+  }
   function applyTransfers() {
     if (!S) return;
-    for (const t of S.txns) if (t.internalMode !== 'manual' && t.internalMode !== 'off') { unmarkTransfer(t); delete t.internalMode; }
+    // tidy matching entries: drop ones whose transfer is gone, and swap in the bank's real entry once it's uploaded
+    S.txns = S.txns.filter((m) => !m.mirror || S.txns.some((x) => x.id === m.pair && x.pair === m.id));
+    for (const m of S.txns.filter((x) => x.mirror)) {
+      const real = S.txns.find((x) => !x.mirror && x.id !== m.pair && x.accountId === m.accountId && x.dir === m.dir
+        && Math.abs(x.amount - m.amount) < 0.005 && dayGap(x.date < m.date ? x.date : m.date, x.date < m.date ? m.date : x.date) <= 3 && !(x.internal && x.pair));
+      if (!real) continue;
+      const partner = S.txns.find((x) => x.id === m.pair);
+      S.txns = S.txns.filter((x) => x.id !== m.id);
+      markTransfer(real, partner.id, 'manual'); partner.pair = real.id;
+    }
+    for (const t of S.txns) if (!t.mirror && t.internalMode !== 'manual' && t.internalMode !== 'off') { unmarkTransfer(t); delete t.internalMode; }
     if (S.accounts.length >= 2) {
       // a transfer you marked yourself whose other side wasn't saved yet can still be matched
-      const free = S.txns.filter((t) => !t.internalMode || (t.internalMode === 'manual' && !t.pair));
+      const free = S.txns.filter((t) => !t.mirror && (!t.internalMode || (t.internalMode === 'manual' && !t.pair)));
       for (const [o, i] of P.pairTransfers(free)) {
         const a = S.txns.find((t) => t.id === o), b = S.txns.find((t) => t.id === i);
         const mode = a.internalMode === 'manual' || b.internalMode === 'manual' ? 'manual' : 'auto';
@@ -448,7 +501,7 @@
   }
   const prevPeriod = (p) => periodFor(addDays(p.start, -1));
   const nextPeriod = (p) => periodFor(addDays(p.end, 1));
-  const inPeriod = (p) => S.txns.filter((t) => t.date >= p.start && t.date <= p.end);
+  const inPeriod = (p) => S.txns.filter((t) => t.date >= p.start && t.date <= p.end && inFocus(t));
   function defaultAnchor() {
     const today = todayISO();
     if (!S.txns.length) return today;
@@ -496,7 +549,7 @@
     const tOut = periods.map((q) => inPeriod(q).filter(counts).reduce((s, t) => s + t.amount, 0));
     const tIn = periods.map((q) => inPeriod(q).filter(isIn).reduce((s, t) => s + t.amount, 0));
 
-    const series = balanceSeries(p.start, p.end);
+    const series = balanceSeries(p.start, p.end, focusAcct() || null);
     const hasSeries = series.some((s) => s.v != null);
 
     v.innerHTML = `
@@ -759,7 +812,7 @@
 
   // Repeats are only checked against the same account.
   function applyDups(items, accountId) {
-    const dups = P.findDuplicates(items, S.txns.filter((t) => t.accountId === accountId));
+    const dups = P.findDuplicates(items, S.txns.filter((t) => t.accountId === accountId && !t.mirror));
     for (const it of items) {
       it.dup = dups.get(it.key) || null;
       if (!it.userSet) it.include = !it.dup;
@@ -1274,12 +1327,12 @@
   }
   function otherAcct(t) {
     const p = t.pair && S.txns.find((x) => x.id === t.pair);
-    return p ? acctOf(p.accountId).name : 'your other account';
+    return p ? acctShort(acctOf(p.accountId)) : 'your other account';
   }
   function txRow(t) {
     const c = catById(t.category);
     return `<div class="tx" data-id="${t.id}"><div class="dot" style="background:${c.color}">${t.internal ? '⇄' : esc(c.name.slice(0, 1))}</div>
-      <div class="mid"><div class="d1">${esc(t.desc)}</div><div class="d2">${esc(c.name)}${t.internal ? ` · <span class="own">${t.dir === 'out' ? 'to' : 'from'} ${esc(otherAcct(t))}</span>` : ''}${t.detail ? ' · ' + esc(t.detail) : ''}</div></div>
+      <div class="mid"><div class="d1">${esc(t.desc)}</div><div class="d2">${S.accounts.length > 1 ? acctChip(t.accountId || S.accounts[0].id) : ''}${esc(c.name)}${t.internal ? ` · <span class="own">${t.dir === 'out' ? 'to' : 'from'} ${esc(otherAcct(t))}</span>` : ''}${t.detail ? ' · ' + esc(t.detail) : ''}</div></div>
       <div class="amt num ${t.dir}">${t.dir === 'out' ? '−' : '+'}${fmt(t.amount)}</div></div>`;
   }
   function editTx(id) {
@@ -1293,9 +1346,11 @@
       <label class="field"><span>Category</span><select id="eCat">${S.categories.map((c) => `<option value="${c.id}" ${c.id === t.category ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
       <label class="field"><span>Notes</span><input type="text" id="eNote" value="${esc(t.detail)}"></label>
       ${S.accounts.length > 1 ? `<label class="field"><span>Account</span><select id="eAcct">${S.accounts.map((a) => `<option value="${a.id}" ${a.id === t.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>` : ''}
-      ${S.accounts.length > 1 ? (t.internal
-        ? `<div class="banner info" style="margin-bottom:12px">⇄ <div><b>Transfer between your accounts</b><br>${t.dir === 'out' ? `${esc(acctOf(t.accountId).name)} → ${esc(otherAcct(t))}` : `${esc(otherAcct(t))} → ${esc(acctOf(t.accountId).name)}`}. It moves your balance between accounts but isn't counted as spending or money in.</div><button id="eNotOwn">Not a transfer</button></div>`
-        : `<label class="row small" style="margin-bottom:12px"><input type="checkbox" id="eOwn" style="width:20px;height:20px;accent-color:var(--navy)"> This is a transfer between my accounts</label>`) : ''}
+      ${S.accounts.length > 1 ? `<label class="field"><span>Transfer between my accounts? ${t.dir === 'out' ? 'Sent to' : 'Came from'}</span><select id="eOwnAcct">
+        <option value="">No, not between my accounts</option>
+        ${S.accounts.filter((a) => a.id !== t.accountId).map((a) => `<option value="${a.id}" ${t.internal && t.pair && (S.txns.find((x) => x.id === t.pair) || {}).accountId === a.id ? 'selected' : ''}>${esc(acctLabel(a))}</option>`).join('')}
+        ${t.internal && !t.pair ? '<option value="?" selected>One of my accounts (not set)</option>' : ''}</select></label>
+        ${t.internal ? `<div class="tiny" style="margin:-6px 0 12px">${t.mirror ? 'This entry was added to match the transfer. It will be swapped for the bank\'s own entry when you upload it.' : (S.txns.find((x) => x.id === t.pair) || {}).mirror ? 'A matching entry was added to the other bank, so its balance moves too.' : t.pair ? 'Matched with the entry from the other bank.' : 'Choose the other bank so its balance moves too.'} Not counted as spending or money in.</div>` : ''}` : ''}
       <label class="row small" style="margin-bottom:12px"><input type="checkbox" id="eSal" ${isSalary(t) ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--navy)"> This is my salary (starts a new pay cycle)</label>
       ${t.balance != null ? `<div class="tiny" style="margin-bottom:12px">Bank balance after this: ${fmt(t.balance)}</div>` : ''}
       ${file ? `<button class="btn block" id="eFile" style="margin-bottom:10px">View the ${file.kind === 'pdf' ? 'statement' : 'screenshot'} (${esc(file.name)})</button>` : ''}
@@ -1303,38 +1358,52 @@
     let dir = t.dir;
     $$('#eDir button').forEach((b) => b.onclick = () => { dir = b.dataset.dir; $$('#eDir button').forEach((x) => x.classList.toggle('on', x === b)); });
     $('#eFile') && ($('#eFile').onclick = () => viewFile(file.id));
-    $('#eNotOwn') && ($('#eNotOwn').onclick = async () => {
-      const other = t.pair && S.txns.find((x) => x.id === t.pair);
-      for (const x of [t, other].filter(Boolean)) { unmarkTransfer(x); x.internalMode = 'off'; }
-      await saveState(); closeSheet(); render(); toast('Got it. It now counts as normal money in and out.');
+    // keep the category and the "other bank" choice in step
+    const otherIds = S.accounts.filter((a) => a.id !== t.accountId).map((a) => a.id);
+    $('#eOwnAcct') && ($('#eOwnAcct').onchange = (e) => {
+      if (e.target.value) $('#eCat').value = 'interbank';
+      else if ($('#eCat').value === 'interbank') $('#eCat').value = t.prevCategory && t.prevCategory !== 'interbank' ? t.prevCategory : (t.dir === 'in' ? 'income' : 'transfers');
     });
+    $('#eCat').onchange = (e) => {
+      const sel = $('#eOwnAcct'); if (!sel) return;
+      if (e.target.value === 'interbank' && !sel.value) sel.value = otherIds.length === 1 ? otherIds[0] : (sel.querySelector('option[value="?"]') ? '?' : otherIds[0]);
+      if (e.target.value !== 'interbank') sel.value = '';
+    };
     $('#eSave').onclick = async () => {
       let newCat = $('#eCat').value;
-      const wasOwn = t.internal;
-      if (wasOwn && newCat !== 'interbank') {
-        // picking another category means it isn't a transfer between your accounts
-        const other = t.pair && S.txns.find((x) => x.id === t.pair);
-        if (other) { unmarkTransfer(other); other.internalMode = 'off'; }
-        delete t.internal; delete t.pair; delete t.prevCategory; t.internalMode = 'off';
-      }
-      const ownTick = !wasOwn && (newCat === 'interbank' || ($('#eOwn') && $('#eOwn').checked));
-      if (newCat === 'interbank' && !wasOwn && !ownTick) newCat = t.category;
-      Object.assign(t, { desc: $('#eDesc').value.trim() || t.desc, date: $('#eDate').value || t.date, amount: P.round2(parseFloat($('#eAmt').value) || t.amount), dir, category: newCat, detail: $('#eNote').value });
-      if (newCat !== 'interbank') S.rules[P.normKey(t.desc)] = newCat;
+      const ownSel = $('#eOwnAcct');
+      let target = ownSel ? ownSel.value : (newCat === 'interbank' ? '?' : '');
+      if (newCat === 'interbank' && !target) target = '?';
+      const oldPair = t.pair && S.txns.find((x) => x.id === t.pair);
+      Object.assign(t, { desc: $('#eDesc').value.trim() || t.desc, date: $('#eDate').value || t.date, amount: P.round2(parseFloat($('#eAmt').value) || t.amount), dir, detail: $('#eNote').value });
       if ($('#eAcct')) t.accountId = $('#eAcct').value;
       const sal = $('#eSal').checked;
       const auto = t.dir === 'in' && /PAYROLL|SALARY|GAJI/i.test(`${t.desc} ${t.detail}`);
       t.salary = sal === auto ? undefined : sal;
-      if (ownTick) {
-        // find the matching entry in another account, if there is one
-        const pool = S.txns.filter((x) => x.id === t.id || !x.internal);
+      const keepPair = target && oldPair && (target === '?' || oldPair.accountId === target) && oldPair.accountId !== t.accountId;
+      if (!keepPair && oldPair) {
+        // the old match no longer fits: remove a matching entry the app added, or free the other bank's own entry
+        if (oldPair.mirror) S.txns = S.txns.filter((x) => x.id !== oldPair.id);
+        else { unmarkTransfer(oldPair); oldPair.internalMode = 'off'; }
+        delete t.pair;
+      }
+      if (keepPair && oldPair.mirror) Object.assign(oldPair, { date: t.date, amount: t.amount, dir: t.dir === 'out' ? 'in' : 'out', desc: t.desc });
+      if (!target) {
+        if (t.internal) { unmarkTransfer(t); t.internalMode = 'off'; if (newCat === 'interbank') newCat = t.category; }
+        t.category = newCat;
+        if (newCat !== 'interbank') S.rules[P.normKey(t.desc)] = newCat;
+      } else if (!keepPair) {
+        markTransfer(t, null, 'manual');
+        // look for the other bank's own entry first; if it isn't uploaded yet, add a matching one so both balances move
+        const pool = S.txns.filter((x) => x.id === t.id || (!x.mirror && !(x.internal && x.pair) && (target === '?' || x.accountId === target)));
         const pair = P.pairTransfers(pool).find(([o, i]) => o === t.id || i === t.id);
         const other = pair && S.txns.find((x) => x.id === (pair[0] === t.id ? pair[1] : pair[0]));
-        markTransfer(t, other && other.id, 'manual');
-        if (other) markTransfer(other, t.id, 'manual');
+        if (other) { markTransfer(other, t.id, 'manual'); t.pair = other.id; }
+        else if (target !== '?') t.pair = makeMirror(t, target).id;
       }
       applyTransfers();
-      await saveState(); closeSheet(); render(); toast('Saved.', true);
+      await saveState(); closeSheet(); render();
+      toast(target && target !== '?' && !keepPair ? `Saved. Both ${acctShort(acctOf(t.accountId))} and ${acctShort(acctOf(target))} are updated.` : 'Saved.', true);
     };
     $('#eDel').onclick = async () => {
       if (!(await confirmBox('Delete this transaction?', `${t.desc} · ${fmt(t.amount)}`, 'Delete'))) return;

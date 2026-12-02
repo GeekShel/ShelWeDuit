@@ -393,3 +393,12 @@ h1, h2, h3, .balance-bar .val, .hero .big, .hero .in, .month-nav h1, #lock h1, .
 
 .tx .own { color: var(--navy-2); font-weight: 700; }
 .drop .up-acct { max-width: 320px; margin: 14px auto 0; text-align: left; }
+
+.acct-chip { display: inline-block; font-size: 11px; font-weight: 800; line-height: 1; padding: 3px 6px; margin-right: 6px; border-radius: 6px;
+  color: var(--c); background: color-mix(in srgb, var(--c) 16%, transparent); vertical-align: 1px; letter-spacing: .2px; }
+:root[data-mode="dark"] .acct-chip { color: color-mix(in srgb, var(--c) 55%, white); background: color-mix(in srgb, var(--c) 28%, transparent); }
+.focus-row { width: 100%; border: 0; background: none; font: inherit; color: inherit; gap: 10px; cursor: pointer; }
+.focus-row.on { background: color-mix(in srgb, var(--navy-2) 12%, transparent); }
+.focus-row .tick { width: 18px; color: var(--navy-2); font-weight: 800; }
+.acct-dot { width: 14px; height: 14px; border-radius: 50%; flex: none; }
+.acct-dot.all { width: auto; height: auto; border-radius: 0; font-weight: 800; color: var(--navy-2); }
