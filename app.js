@@ -445,6 +445,33 @@
       mirror: true, internal: true, internalMode: 'manual', pair: t.id };
     S.txns.push(m); return m;
   }
+  // Link a saved entry to the other side of the transfer in account `target` ('?' = one of my accounts, not set).
+  function linkTransfer(t, target) {
+    const old = t.pair && S.txns.find((x) => x.id === t.pair);
+    if (old && (target === '?' || old.accountId === target)) { markTransfer(t, old.id, 'manual'); markTransfer(old, t.id, 'manual'); return old; }
+    if (old) { if (old.mirror) S.txns = S.txns.filter((x) => x.id !== old.id); else { unmarkTransfer(old); old.internalMode = 'off'; } }
+    markTransfer(t, null, 'manual');
+    const pool = S.txns.filter((x) => x.id === t.id || (!x.mirror && !(x.internal && x.pair) && x.accountId !== t.accountId && (target === '?' || x.accountId === target)));
+    const pair = P.pairTransfers(pool).find(([o, i]) => o === t.id || i === t.id);
+    const other = pair && S.txns.find((x) => x.id === (pair[0] === t.id ? pair[1] : pair[0]));
+    if (other) { markTransfer(other, t.id, 'manual'); t.pair = other.id; return other; }
+    if (target !== '?') { const m = makeMirror(t, target); t.pair = m.id; return m; }
+    return null;
+  }
+  // While reviewing: spot new entries that match one already saved in another of your accounts.
+  function suggestTransfers(R) {
+    if (S.accounts.length < 2) return;
+    const items = R.items.filter((it) => !it.dup);
+    const pool = [...items.map((it) => ({ id: 'rv:' + it.key, accountId: R.account, dir: it.dir, amount: it.amount, date: it.date, desc: it.desc, detail: it.detail })),
+      ...S.txns.filter((x) => !x.mirror && !(x.internal && x.pair) && x.accountId !== R.account)];
+    for (const [o, i] of P.pairTransfers(pool)) {
+      const [mine, theirs] = String(o).startsWith('rv:') ? [o, i] : [i, o];
+      if (!String(mine).startsWith('rv:') || String(theirs).startsWith('rv:')) continue;
+      const it = R.items.find((x) => 'rv:' + x.key === mine);
+      if (it.ownOff || it.catSet) continue;
+      it.prevGuess = it.category; it.category = 'interbank'; it.ownAcct = S.txns.find((x) => x.id === theirs).accountId; it.ownFound = true;
+    }
+  }
   function applyTransfers() {
     if (!S) return;
     // tidy matching entries: drop ones whose transfer is gone, and swap in the bank's real entry once it's uploaded
@@ -802,6 +829,7 @@
         category: P.guessCategory(t, S.rules), guess: P.guessCategory(t, S.rules), include: !t.amountCheck, userSet: !!t.amountCheck }));
     }
     applyDups(items, R.account);
+    R.items = items; suggestTransfers(R);
     // Where screenshots show balances, check each one follows from the one before it.
     const shotRun = items.filter((i) => !i.dup && R.sources[i.fileKey].kind === 'screenshot').sort((a, b) => -order2(a, b));
     const breaks = P.balanceBreaks(shotRun);
@@ -866,6 +894,10 @@
             </div>
           </details>
           ${it.dup ? '' : `<div class="row small" style="margin-top:4px"><span class="muted">Category:</span><select data-f="category" style="width:auto;padding:5px 8px;font-size:13px">${catOpts(it.category)}</select></div>`}
+          ${!it.dup && it.category === 'interbank' && S.accounts.length > 1 ? `<div class="row small" style="margin-top:6px;flex-wrap:wrap"><span class="muted">⇄ ${it.dir === 'out' ? 'Sent to' : 'Came from'}:</span><select data-f="ownAcct" style="width:auto;padding:5px 8px;font-size:13px">
+            ${S.accounts.filter((a) => a.id !== R.account).map((a) => `<option value="${a.id}" ${it.ownAcct === a.id ? 'selected' : ''}>${esc(acctLabel(a))}</option>`).join('')}
+            <option value="?" ${it.ownAcct === '?' ? 'selected' : ''}>Not sure</option></select>
+            <span class="tiny" style="flex-basis:100%">${it.ownFound && it.ownAcct !== '?' ? 'Matches an entry already saved in that bank.' : it.ownAcct === '?' ? "Won't count as spending. Pick the bank so its balance moves too." : "If that bank's side isn't saved yet, a matching entry is added there so both balances move."}</span></div>` : ''}
         </div>`).join('')}
       <div class="sticky-actions"><button class="btn" id="rvCancel">Cancel</button><button class="btn primary" id="rvSave">Save ${sel}</button></div>`;
 
@@ -887,7 +919,13 @@
         if (f === 'include') { it.include = e.target.checked; it.userSet = true; card.classList.toggle('off', !it.include); $('#rvSave').textContent = `Save ${R.items.filter((i) => i.include).length}`; return; }
         if (f === 'amount') it.amount = P.round2(parseFloat(e.target.value) || 0);
         else it[f] = e.target.value;
-        if (f === 'category') $$('select[data-f=category]', card).forEach((s) => { s.value = it.category; });
+        if (f === 'category') {
+          it.catSet = true;
+          if (it.category === 'interbank') { if (!it.ownAcct) { const others = S.accounts.filter((a) => a.id !== R.account); it.ownAcct = others.length === 1 ? others[0].id : '?'; } }
+          else if (it.ownAcct) { delete it.ownAcct; it.ownFound = false; it.ownOff = true; }
+          const y = window.scrollY; renderReview(); window.scrollTo(0, y); return;
+        }
+        if (f === 'ownAcct') { it.ownFound = false; const y = window.scrollY; renderReview(); window.scrollTo(0, y); return; }
         if (f === 'desc' || f === 'amount' || f === 'date') { const top = card.querySelector('.top b'); top.textContent = it.desc; card.querySelector('.amt').textContent = (it.dir === 'out' ? '−' : '+') + fmt(it.amount); }
       });
       $$('.dir-toggle button', card).forEach((b) => b.addEventListener('click', () => {
@@ -930,20 +968,24 @@
       }
       S.settings.lastAccount = R.account;
       const pairedBefore = new Set(S.txns.filter((t) => t.internal).map((t) => t.id));
-      let added = 0; const ownPicked = [];
+      let added = 0; const ownPicked = []; const ownOff = [];
       for (const it of R.items) {
         if (!it.include) continue;
         const nid = uid();
-        if (it.category === 'interbank') ownPicked.push(nid);
+        if (it.category === 'interbank') ownPicked.push([nid, it.ownAcct || '?']);
+        else if (it.ownOff) ownOff.push(nid);
         S.txns.push({ id: nid, prevCategory: it.category === 'interbank' ? (it.guess !== 'interbank' ? it.guess : undefined) : undefined, date: it.date, desc: it.desc.trim() || 'Unknown', detail: it.detail || '', amount: P.round2(+it.amount),
           dir: it.dir, balance: it.balance ?? null, category: it.category, accountId: R.account, serial: it.serial || '', seq: it.seq || 0,
           fileId: fileIds[it.fileKey] || null, source: R.sources[it.fileKey].kind, addedAt: now.getTime() });
         if (it.category !== it.guess && it.category !== 'interbank') S.rules[P.normKey(it.desc)] = it.category;
         added++;
       }
+      // ones you said aren't transfers stay out of the automatic matching
+      for (const id of ownOff) { const t = S.txns.find((x) => x.id === id); t.internalMode = 'off'; }
       applyTransfers();
-      // ones you put in Inter-bank transfers yourself stay there, matched with the other bank if it's already saved
-      for (const id of ownPicked) { const t = S.txns.find((x) => x.id === id); if (!t.internal) markTransfer(t, null, 'manual'); }
+      // ones in Inter-bank transfers are linked to the bank you chose: its own entry if saved, otherwise a matching one is added
+      for (const [id, target] of ownPicked) linkTransfer(S.txns.find((x) => x.id === id), target);
+      applyTransfers();
       const newPairs = S.txns.filter((t) => t.internal && !pairedBefore.has(t.id) && t.dir === 'out').length;
       await saveState();
       ui.review = null;
