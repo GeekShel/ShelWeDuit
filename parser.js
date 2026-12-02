@@ -889,6 +889,7 @@
     { id: 'medical', name: 'Medical', color: '#ef4444' },
     { id: 'giving', name: 'Church & giving', color: '#f59e0b' },
     { id: 'transfers', name: 'Transfers', color: '#0ea5e9' },
+    { id: 'interbank', name: 'Inter-bank transfers', color: '#0b7a6e' },
     { id: 'cash', name: 'Cash withdrawal', color: '#84cc16' },
     { id: 'shopping', name: 'Shopping', color: '#d946ef' },
     { id: 'income', name: 'Income', color: '#16a34a' },

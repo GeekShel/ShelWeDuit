@@ -117,7 +117,7 @@
       settings: { warnLimit: 0, critLimit: 0, periodMode: 'month', payDay: 0, autoLockMin: 2, backupDays: 7, lastBackup: 0, lastAccount: 'main', createdAt: Date.now() },
       accounts: [{ id: 'main', name: 'Main account', bank: '', start: null }],
       layouts: {},
-      categories: P.DEFAULT_CATEGORIES.map((c) => ({ ...c, counts: c.id !== 'income' })),
+      categories: P.DEFAULT_CATEGORIES.map((c) => ({ ...c, counts: c.id !== 'income' && c.id !== 'interbank' })),
       rules: {},
       txns: [],
       files: [],
@@ -230,12 +230,12 @@
     }
     for (const t of S.txns) if (!t.accountId) t.accountId = S.accounts[0].id;
     if (!S.layouts) S.layouts = {};
-    applyTransfers();
     for (const c of P.DEFAULT_CATEGORIES) {
       const have = S.categories.find((x) => x.id === c.id);
-      if (!have) S.categories.splice(Math.max(0, S.categories.length - 1), 0, { ...c, counts: c.id !== 'income' });
+      if (!have) S.categories.splice(Math.max(0, S.categories.length - 1), 0, { ...c, counts: c.id !== 'income' && c.id !== 'interbank' });
       else if (P.OLD_COLOURS[c.id] && have.color.toLowerCase() === P.OLD_COLOURS[c.id]) have.color = c.color; // brighter colours, unless you changed them
     }
+    applyTransfers();
   }
 
   function lock() {
@@ -392,15 +392,29 @@
   // A move between your own accounts is money out of one and money in to the other, so it's left out of combined totals.
   const counts = (t) => t.dir === 'out' && !t.internal && catById(t.category).counts !== false;
   const isIn = (t) => t.dir === 'in' && !t.internal;
+  // Both sides of a transfer between your own accounts go in the Inter-bank transfers category; the old one is kept to put back.
+  function markTransfer(t, pairId, mode) {
+    if (t.category !== 'interbank') t.prevCategory = t.category;
+    t.category = 'interbank'; t.internal = true; t.internalMode = mode;
+    if (pairId) t.pair = pairId; else delete t.pair;
+  }
+  function unmarkTransfer(t) {
+    if (t.category === 'interbank') t.category = t.prevCategory && t.prevCategory !== 'interbank' ? t.prevCategory : (t.dir === 'in' ? 'income' : 'transfers');
+    delete t.prevCategory; delete t.internal; delete t.pair;
+  }
   function applyTransfers() {
     if (!S) return;
-    for (const t of S.txns) if (t.internalMode !== 'manual' && t.internalMode !== 'off') { delete t.internal; delete t.pair; delete t.internalMode; }
-    if (S.accounts.length < 2) return;
-    const free = S.txns.filter((t) => !t.internalMode);
-    for (const [o, i] of P.pairTransfers(free)) {
-      const a = S.txns.find((t) => t.id === o), b = S.txns.find((t) => t.id === i);
-      Object.assign(a, { internal: true, pair: b.id, internalMode: 'auto' }); Object.assign(b, { internal: true, pair: a.id, internalMode: 'auto' });
+    for (const t of S.txns) if (t.internalMode !== 'manual' && t.internalMode !== 'off') { unmarkTransfer(t); delete t.internalMode; }
+    if (S.accounts.length >= 2) {
+      // a transfer you marked yourself whose other side wasn't saved yet can still be matched
+      const free = S.txns.filter((t) => !t.internalMode || (t.internalMode === 'manual' && !t.pair));
+      for (const [o, i] of P.pairTransfers(free)) {
+        const a = S.txns.find((t) => t.id === o), b = S.txns.find((t) => t.id === i);
+        const mode = a.internalMode === 'manual' || b.internalMode === 'manual' ? 'manual' : 'auto';
+        markTransfer(a, b.id, mode); markTransfer(b, a.id, mode);
+      }
     }
+    for (const t of S.txns) if (t.internal && t.category !== 'interbank') markTransfer(t, t.pair, t.internalMode);
     // a manual pair whose partner was deleted stays marked on its own
   }
   const isSalary = (t) => (t.salary === true) || (t.salary !== false && t.dir === 'in' && /PAYROLL|SALARY|GAJI/i.test(`${t.desc} ${t.detail}`));
@@ -633,17 +647,24 @@
         <svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="var(--navy-2)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-5-5L5 21"/></svg>
         <h2 style="margin:10px 0 4px">Add screenshots or statements</h2>
         <div class="muted small">Screenshots from your banking app or online banking, or PDF bank statements. You can pick several at once.</div>
+        <label class="field up-acct"><span>Which bank are these from?</span><select id="upAcct">${S.accounts.map((a) => `<option value="${a.id}" ${a.id === upAccount() ? 'selected' : ''}>${esc(acctLabel(a))}</option>`).join('')}<option value="__new">＋ Add another bank…</option></select></label>
         <button class="btn primary big-btn" id="pick">Choose files</button>
       </div>
       <div class="card" style="margin-top:14px"><h2>Tips for the best reading</h2>
-        <div class="small muted">• Choose the right account when you review, so each bank keeps its own balance.<br>
+        <div class="small muted">• Pick the bank before choosing files, so each bank keeps its own balance. You can still change it when you review.<br>
         • Screenshots that show a balance on each line (often online banking) keep the top bar exact.<br>
         • Take screenshots in order. Overlaps are fine, because repeats are flagged before anything is saved.<br>
         • PDF statements read most accurately. Scanned or photographed statements can't be read yet.<br>
         • Nothing leaves your phone. Reading happens right here.</div>
       </div>`;
     $('#pick').onclick = () => $('#fileInput').click();
+    $('#upAcct').onchange = async (e) => {
+      let id = e.target.value;
+      if (id === '__new') { id = await newAccount(); if (!id) { e.target.value = upAccount(); return; } }
+      S.settings.lastAccount = id; await saveState(); renderUpload();
+    };
   }
+  const upAccount = () => (S.accounts.find((a) => a.id === S.settings.lastAccount) ? S.settings.lastAccount : S.accounts[0].id);
 
   function renderReading() {
     const r = ui.review.reading;
@@ -680,7 +701,7 @@
         sources.push({ fileKey: fi, file: f, kind: 'screenshot', error: true });
       }
     }
-    const account = S.accounts.find((a) => a.id === S.settings.lastAccount) ? S.settings.lastAccount : S.accounts[0].id;
+    const account = upAccount();
     ui.review = { sources, baseProblems: problems, keepFiles: true, account };
     buildItems(ui.review);
     busy = false; lastActive = Date.now();
@@ -763,7 +784,7 @@
         ${R.balanceOk ? `<div class="banner info" style="margin:10px 0 0">✅ <div>Balances check out: all ${R.balanceChecked} balances follow on from each other, so the amounts look right.</div></div>` : ''}
         ${R.breaks ? `<div class="banner warn" style="margin:10px 0 0">⚠️ <div>${R.breaks} place${R.breaks === 1 ? '' : 's'} where the balance doesn't add up. Check the entries marked below.</div></div>` : ''}
         ${R.problems.length ? `<div class="banner warn" style="margin:10px 0 0">⚠️ <div>${R.problems.map(esc).join('<br>')}</div></div>` : ''}
-        <label class="field" style="margin:12px 0 4px"><span>Which account are these from?</span><select id="rvAcct">${S.accounts.map((a) => `<option value="${a.id}" ${a.id === R.account ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}<option value="__new">＋ Add another account…</option></select></label>
+        <label class="field" style="margin:12px 0 4px"><span>Which account are these from?</span><select id="rvAcct">${S.accounts.map((a) => `<option value="${a.id}" ${a.id === R.account ? 'selected' : ''}>${esc(acctLabel(a))}</option>`).join('')}<option value="__new">＋ Add another bank…</option></select></label>
         <details class="files-box"><summary class="small">Files and layouts (${R.sources.length}) · not read right? Teach the layout</summary>
           ${R.sources.map((s) => `<div class="file-row" data-key="${s.fileKey}"><div class="grow"><div class="small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.file.name)}</div>
             <div class="tiny">${s.error ? 'Could not be read' : `${s.count} found · read with ${s.used === 'std' ? 'standard reading' : 'your ' + TYPE_NAMES[s.used].toLowerCase().replace(/s$/, '') + ' layout'}`}</div></div>
@@ -803,11 +824,7 @@
     });
     $('#rvAcct').onchange = async (e) => {
       let id = e.target.value;
-      if (id === '__new') {
-        const name = await askText('Name of the account (for example Maybank Savings)', 'Account name');
-        if (!name) { e.target.value = R.account; return; }
-        id = 'a' + uid().slice(0, 8); S.accounts.push({ id, name: name.trim(), start: null }); await saveState();
-      }
+      if (id === '__new') { id = await newAccount(); if (!id) { e.target.value = R.account; return; } }
       R.account = id; buildItems(R); renderReview();
     };
     $$('.rv', v).forEach((card) => {
@@ -860,21 +877,25 @@
       }
       S.settings.lastAccount = R.account;
       const pairedBefore = new Set(S.txns.filter((t) => t.internal).map((t) => t.id));
-      let added = 0;
+      let added = 0; const ownPicked = [];
       for (const it of R.items) {
         if (!it.include) continue;
-        S.txns.push({ id: uid(), date: it.date, desc: it.desc.trim() || 'Unknown', detail: it.detail || '', amount: P.round2(+it.amount),
+        const nid = uid();
+        if (it.category === 'interbank') ownPicked.push(nid);
+        S.txns.push({ id: nid, prevCategory: it.category === 'interbank' ? (it.guess !== 'interbank' ? it.guess : undefined) : undefined, date: it.date, desc: it.desc.trim() || 'Unknown', detail: it.detail || '', amount: P.round2(+it.amount),
           dir: it.dir, balance: it.balance ?? null, category: it.category, accountId: R.account, serial: it.serial || '', seq: it.seq || 0,
           fileId: fileIds[it.fileKey] || null, source: R.sources[it.fileKey].kind, addedAt: now.getTime() });
-        if (it.category !== it.guess) S.rules[P.normKey(it.desc)] = it.category;
+        if (it.category !== it.guess && it.category !== 'interbank') S.rules[P.normKey(it.desc)] = it.category;
         added++;
       }
       applyTransfers();
+      // ones you put in Inter-bank transfers yourself stay there, matched with the other bank if it's already saved
+      for (const id of ownPicked) { const t = S.txns.find((x) => x.id === id); if (!t.internal) markTransfer(t, null, 'manual'); }
       const newPairs = S.txns.filter((t) => t.internal && !pairedBefore.has(t.id) && t.dir === 'out').length;
       await saveState();
       ui.review = null;
       busy = false;
-      if (newPairs) setTimeout(() => toast(`⇄ Found ${newPairs} transfer${newPairs === 1 ? '' : 's'} between your accounts. They won't count as spending.`), 2600);
+      if (newPairs) setTimeout(() => toast(`⇄ Found ${newPairs} transfer${newPairs === 1 ? '' : 's'} between your accounts. Both sides are now under Inter-bank transfers and don't count as spending.`), 2600);
       toast(`Nice, all saved! ${added} transaction${added === 1 ? '' : 's'} added.`, true);
       const b = computeBalance(); const lvl = b && alertLevel(b.value);
       if (lvl) setTimeout(() => toast(lvl === 'crit' ? `Careful! Balance ${fmt(b.value)} is below your critical limit.` : `Steady lah, balance ${fmt(b.value)} is below your warning limit.`), 2600);
@@ -1257,8 +1278,8 @@
   }
   function txRow(t) {
     const c = catById(t.category);
-    return `<div class="tx" data-id="${t.id}"><div class="dot" style="background:${t.internal ? 'var(--navy-2)' : c.color}">${t.internal ? '⇄' : esc(c.name.slice(0, 1))}</div>
-      <div class="mid"><div class="d1">${esc(t.desc)}</div><div class="d2">${t.internal ? `<span class="own">${t.dir === 'out' ? 'To' : 'From'} ${esc(otherAcct(t))}</span>` : esc(c.name)}${t.detail ? ' · ' + esc(t.detail) : ''}</div></div>
+    return `<div class="tx" data-id="${t.id}"><div class="dot" style="background:${c.color}">${t.internal ? '⇄' : esc(c.name.slice(0, 1))}</div>
+      <div class="mid"><div class="d1">${esc(t.desc)}</div><div class="d2">${esc(c.name)}${t.internal ? ` · <span class="own">${t.dir === 'out' ? 'to' : 'from'} ${esc(otherAcct(t))}</span>` : ''}${t.detail ? ' · ' + esc(t.detail) : ''}</div></div>
       <div class="amt num ${t.dir}">${t.dir === 'out' ? '−' : '+'}${fmt(t.amount)}</div></div>`;
   }
   function editTx(id) {
@@ -1284,23 +1305,33 @@
     $('#eFile') && ($('#eFile').onclick = () => viewFile(file.id));
     $('#eNotOwn') && ($('#eNotOwn').onclick = async () => {
       const other = t.pair && S.txns.find((x) => x.id === t.pair);
-      for (const x of [t, other].filter(Boolean)) { x.internal = false; x.internalMode = 'off'; delete x.pair; }
+      for (const x of [t, other].filter(Boolean)) { unmarkTransfer(x); x.internalMode = 'off'; }
       await saveState(); closeSheet(); render(); toast('Got it. It now counts as normal money in and out.');
     });
     $('#eSave').onclick = async () => {
-      const newCat = $('#eCat').value;
+      let newCat = $('#eCat').value;
+      const wasOwn = t.internal;
+      if (wasOwn && newCat !== 'interbank') {
+        // picking another category means it isn't a transfer between your accounts
+        const other = t.pair && S.txns.find((x) => x.id === t.pair);
+        if (other) { unmarkTransfer(other); other.internalMode = 'off'; }
+        delete t.internal; delete t.pair; delete t.prevCategory; t.internalMode = 'off';
+      }
+      const ownTick = !wasOwn && (newCat === 'interbank' || ($('#eOwn') && $('#eOwn').checked));
+      if (newCat === 'interbank' && !wasOwn && !ownTick) newCat = t.category;
       Object.assign(t, { desc: $('#eDesc').value.trim() || t.desc, date: $('#eDate').value || t.date, amount: P.round2(parseFloat($('#eAmt').value) || t.amount), dir, category: newCat, detail: $('#eNote').value });
-      S.rules[P.normKey(t.desc)] = newCat;
+      if (newCat !== 'interbank') S.rules[P.normKey(t.desc)] = newCat;
       if ($('#eAcct')) t.accountId = $('#eAcct').value;
       const sal = $('#eSal').checked;
       const auto = t.dir === 'in' && /PAYROLL|SALARY|GAJI/i.test(`${t.desc} ${t.detail}`);
       t.salary = sal === auto ? undefined : sal;
-      if ($('#eOwn') && $('#eOwn').checked) {
+      if (ownTick) {
         // find the matching entry in another account, if there is one
-        const pool = S.txns.filter((x) => x.id === t.id || (!x.internal && x.internalMode !== 'off'));
+        const pool = S.txns.filter((x) => x.id === t.id || !x.internal);
         const pair = P.pairTransfers(pool).find(([o, i]) => o === t.id || i === t.id);
-        t.internal = true; t.internalMode = 'manual';
-        if (pair) { const other = S.txns.find((x) => x.id === (pair[0] === t.id ? pair[1] : pair[0])); Object.assign(other, { internal: true, internalMode: 'manual', pair: t.id }); t.pair = other.id; }
+        const other = pair && S.txns.find((x) => x.id === (pair[0] === t.id ? pair[1] : pair[0]));
+        markTransfer(t, other && other.id, 'manual');
+        if (other) markTransfer(other, t.id, 'manual');
       }
       applyTransfers();
       await saveState(); closeSheet(); render(); toast('Saved.', true);
@@ -1396,14 +1427,14 @@
         <div class="set-row"><div class="grow">Lock after</div><select id="sLock">${[1, 2, 5, 10].map((n) => `<option ${n === st.autoLockMin ? 'selected' : ''} value="${n}">${n} min</option>`).join('')}</select></div>
         <div class="set-row"><div class="grow">Change PIN</div><button class="link" id="sPin">Change</button></div>
       </div>
+      <h4>Categories</h4><div class="set" id="catList">${S.categories.map(catRow).join('')}</div>
+      <button class="btn block" id="sAddCat" style="margin-top:8px">Add a category</button>
       <h4>Backup</h4><div class="set">
         <div class="set-row"><div class="grow">Last backup<div class="tiny">${st.lastBackup ? new Date(st.lastBackup).toLocaleString('en-GB') : 'Never'}</div></div><button class="link" id="sBackup">Back up now</button></div>
         <div class="set-row"><div class="grow">Remind me every</div><select id="sRemind">${[3, 7, 14, 30].map((n) => `<option ${n === st.backupDays ? 'selected' : ''} value="${n}">${n} days</option>`).join('')}</select></div>
         <div class="set-row"><div class="grow">Restore from a backup<div class="tiny">Replaces everything on this phone</div></div><button class="link" id="sRestore">Restore</button></div>
         <div class="set-row"><div class="grow">Export files unlocked<div class="tiny">Year › month › day folders. Not encrypted.</div></div><button class="link" id="sExport">Export</button></div>
       </div>
-      <h4>Categories</h4><div class="set" id="catList">${S.categories.map(catRow).join('')}</div>
-      <button class="btn block" id="sAddCat" style="margin-top:8px">Add a category</button>
       <h4>Storage & offline</h4><div class="set">
         <div class="set-row"><div class="grow">Storage<div class="tiny">${esc(storage)}</div></div><button class="link" id="sPersist">Protect</button></div>
         <div class="set-row"><div class="grow">Screenshot reader<div class="tiny">${ocr ? 'Downloaded on this phone.' : 'Not downloaded yet. Needs internet once.'}</div></div><button class="link" id="sOcr">${ocr ? 'Check' : 'Download'}</button></div>
@@ -1429,8 +1460,7 @@
       await saveSettings();
     }));
     $$('[data-layouts]').forEach((b) => b.onclick = () => openLayouts(b.dataset.layouts));
-    $('#sAddAcct').onclick = async () => { const name = await askText('Name of the account (for example Maybank Savings)', 'Account name'); if (!name) return;
-      S.accounts.push({ id: 'a' + uid().slice(0, 8), name: name.trim(), start: null }); await saveState(); openSettings(); };
+    $('#sAddAcct').onclick = async () => { if (await newAccount()) openSettings(); };
     $$('.swatch').forEach((b) => b.onclick = () => { Theme.set({ theme: b.dataset.theme }); $$('.swatch').forEach((x) => x.classList.toggle('on', x === b)); render(); });
     $('#sMode').onchange = (e) => { Theme.set({ mode: e.target.value }); render(); };
     $('#sLock').onchange = (e) => { st.autoLockMin = +e.target.value; saveSettings(); };
@@ -1587,6 +1617,32 @@
       const done = (v) => { d.remove(); s.remove(); res(v); };
       d.onclick = () => done(false); s.querySelectorAll('button').forEach((b) => b.onclick = () => done(b.dataset.a === '1'));
       document.body.append(d, s); void prev;
+    });
+  }
+  const acctLabel = (a) => a.bank && !a.name.toLowerCase().includes(a.bank.toLowerCase()) ? `${a.name} (${a.bank})` : a.name;
+  // Ask for a new account's bank and name. Returns the new account id, or null.
+  function newAccount() {
+    return new Promise((res) => {
+      const d = document.createElement('div'); d.className = 'scrim'; d.style.zIndex = 55;
+      const s = document.createElement('div'); s.className = 'sheet'; s.style.zIndex = 56;
+      s.innerHTML = `<div class="grab"></div><h3>Add an account</h3>
+        <label class="field"><span>Bank</span><select id="naBank"><option value="">Choose a bank</option>${BANKS.map((b) => `<option>${esc(b)}</option>`).join('')}</select></label>
+        <label class="field"><span>Account name</span><input type="text" id="naName" placeholder="For example Maybank Savings"></label>
+        <div class="row" style="justify-content:flex-end;gap:8px"><button class="btn" data-a="0">Cancel</button><button class="btn primary" data-a="1">Add</button></div>`;
+      const bank = s.querySelector('#naBank'), name = s.querySelector('#naName');
+      let typed = false; name.oninput = () => { typed = true; };
+      bank.onchange = () => { if (!typed) name.value = bank.value && bank.value !== 'Other' ? bank.value : ''; };
+      const done = async (ok) => {
+        if (ok && !bank.value) { bank.focus(); toast('Choose the bank first.'); return; }
+        d.remove(); s.remove();
+        if (!ok) return res(null);
+        const id = 'a' + uid().slice(0, 8);
+        S.accounts.push({ id, name: name.value.trim() || bank.value, bank: bank.value === 'Other' ? '' : bank.value, start: null });
+        await saveState(); res(id);
+      };
+      d.onclick = () => done(false);
+      s.querySelectorAll('button').forEach((b) => b.onclick = () => done(b.dataset.a === '1'));
+      document.body.append(d, s);
     });
   }
   function askText(title, placeholder, secret = false, mode = 'text') {

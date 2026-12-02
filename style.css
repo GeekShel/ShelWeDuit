@@ -392,3 +392,4 @@ h1, h2, h3, .balance-bar .val, .hero .big, .hero .in, .month-nav h1, #lock h1, .
 .lock-credit { color: #9FB0CB; }
 
 .tx .own { color: var(--navy-2); font-weight: 700; }
+.drop .up-acct { max-width: 320px; margin: 14px auto 0; text-align: left; }
