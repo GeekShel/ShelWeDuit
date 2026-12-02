@@ -857,7 +857,7 @@
     const R = ui.review; const v = $('#view-upload');
     const sel = R.items.filter((i) => i.include).length;
     const dupN = R.items.filter((i) => i.dup).length;
-    const catOpts = (cur) => S.categories.map((c) => `<option value="${c.id}" ${c.id === cur ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+    const catOpts = catOptions;
     v.innerHTML = `
       <div class="card"><h2>Check what I read</h2>
         <div class="small muted">${R.items.length} transaction${R.items.length === 1 ? '' : 's'} from ${R.sources.length} file${R.sources.length === 1 ? '' : 's'}.
@@ -1343,7 +1343,7 @@
       <input type="search" id="txQ" placeholder="Search name, note or amount" value="${esc(F.q)}" style="margin-bottom:8px">
       <div class="filters">
         <select id="fMonth"><option value="">All months</option>${monthsAvail.map((m) => `<option value="${m}" ${m === F.month ? 'selected' : ''}>${MONTHS[+m.slice(5) - 1].slice(0, 3)} ${m.slice(0, 4)}</option>`).join('')}</select>
-        <select id="fCat"><option value="">All categories</option>${S.categories.map((c) => `<option value="${c.id}" ${c.id === F.cat ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+        <select id="fCat"><option value="">All Categories</option>${catOptions(F.cat)}</select>
         ${S.accounts.length > 1 ? `<select id="fAcct"><option value="">All accounts</option>${S.accounts.map((a) => `<option value="${a.id}" ${a.id === F.acct ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>` : ''}
         <select id="fDir"><option value="">In & out</option><option value="out" ${F.dir === 'out' ? 'selected' : ''}>Money out</option><option value="in" ${F.dir === 'in' ? 'selected' : ''}>Money in</option></select>
       </div>
@@ -1385,7 +1385,7 @@
       <div class="row"><label class="field" style="flex:1"><span>Date</span><input type="date" id="eDate" value="${t.date}"></label>
       <label class="field" style="flex:1"><span>Amount (MYR)</span><input type="number" inputmode="decimal" step="0.01" id="eAmt" value="${t.amount}"></label></div>
       <div class="field"><span>Direction</span><div class="dir-toggle" id="eDir"><button data-dir="out" class="out ${t.dir === 'out' ? 'on' : ''}">Money out</button><button data-dir="in" class="in ${t.dir === 'in' ? 'on' : ''}">Money in</button></div></div>
-      <label class="field"><span>Category</span><select id="eCat">${S.categories.map((c) => `<option value="${c.id}" ${c.id === t.category ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
+      <label class="field"><span>Category</span><select id="eCat">${catOptions(t.category)}</select></label>
       <label class="field"><span>Notes</span><input type="text" id="eNote" value="${esc(t.detail)}"></label>
       ${S.accounts.length > 1 ? `<label class="field"><span>Account</span><select id="eAcct">${S.accounts.map((a) => `<option value="${a.id}" ${a.id === t.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>` : ''}
       ${S.accounts.length > 1 ? `<label class="field"><span>Transfer between my accounts? ${t.dir === 'out' ? 'Sent to' : 'Came from'}</span><select id="eOwnAcct">
@@ -1729,6 +1729,13 @@
       d.onclick = () => done(false); s.querySelectorAll('button').forEach((b) => b.onclick = () => done(b.dataset.a === '1'));
       document.body.append(d, s); void prev;
     });
+  }
+  // Category lists: A to Z, each word starting with a capital letter, with Other always last.
+  const capWords = (s) => s.replace(/(^|[\s\-\/(])([a-z])/g, (m, p, ch) => p + ch.toUpperCase());
+  function catOptions(cur) {
+    const isOther = (c) => c.id === 'other' || /^others?$/i.test(c.name.trim());
+    const list = [...S.categories].sort((x, y) => (isOther(x) - isOther(y)) || x.name.localeCompare(y.name, 'en', { sensitivity: 'base' }));
+    return list.map((c) => `<option value="${c.id}" ${c.id === cur ? 'selected' : ''}>${esc(capWords(c.name))}</option>`).join('');
   }
   const acctLabel = (a) => a.bank && !a.name.toLowerCase().includes(a.bank.toLowerCase()) ? `${a.name} (${a.bank})` : a.name;
   // Ask for a new account's bank and name. Returns the new account id, or null.
