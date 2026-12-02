@@ -6,10 +6,10 @@ A private spending tracker for bank screenshots and PDF statements. It runs enti
 
 ## Put it online with GitHub Pages (one time)
 
-1. On github.com, create a new repository, for example `spending-tracker`. Make it **Public** (free GitHub Pages needs a public repository; your data is never stored here).
+1. On github.com, create a new repository, for example `ShelWeDuit`. Make it **Public** (free GitHub Pages needs a public repository; your data is never stored here).
 2. Tap **uploading an existing file** (or **Add file → Upload files**), select **all the files in this folder**, and tap **Commit changes**.
 3. Open the repository's **Settings → Pages**. Under **Build and deployment**, choose **Deploy from a branch**, pick **main** and **/ (root)**, then **Save**.
-4. After a minute or two the address appears at the top of that page, for example `https://YOUR-NAME.github.io/spending-tracker/`.
+4. After a minute or two the address appears at the top of that page, for example `https://YOUR-NAME.github.io/ShelWeDuit/`.
 
 ## Install on your phone
 
