@@ -1,5 +1,5 @@
 /* Keeps the tracker working offline. Your data is never sent anywhere: this only stores the app's own files. */
-const VERSION = 'v7';
+const VERSION = 'v8';
 const APP = 'app-' + VERSION;
 const CDN = 'cdn-v1';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'parser.js', 'manifest.webmanifest',

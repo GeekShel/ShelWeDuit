@@ -854,6 +854,27 @@
     return result;
   }
 
+  /* ---------------- Transfers between your own accounts ---------------- */
+  // Pair a money-out in one account with a money-in of the same amount in another account, a few days apart at most.
+  // txns: [{id, accountId, dir, amount, date, desc, detail}] — returns [[outId, inId], ...]
+  function pairTransfers(txns) {
+    const HINT = /TRANSFER|TRF|TFR|IBG|GIRO|DUITNOW|INSTANT|FUND|OWN|SENDIRI|PINDAH/i;
+    const outs = txns.filter((t) => t.dir === 'out'), ins = txns.filter((t) => t.dir === 'in');
+    const cands = [];
+    for (const a of outs) for (const b of ins) {
+      if (!a.accountId || !b.accountId || a.accountId === b.accountId) continue;
+      if (Math.abs(a.amount - b.amount) > 0.005) continue;
+      const dd = dayDiff(a.date, b.date); if (dd > 3) continue;
+      const hint = HINT.test(`${a.desc} ${a.detail || ''}`) || HINT.test(`${b.desc} ${b.detail || ''}`);
+      if (dd > 1 && !hint) continue;
+      cands.push({ a, b, s: dd * 2 - (hint ? 1 : 0) + (b.date < a.date ? 0.5 : 0) });
+    }
+    cands.sort((x, y) => x.s - y.s);
+    const used = new Set(); const pairs = [];
+    for (const c of cands) { if (used.has(c.a.id) || used.has(c.b.id)) continue; used.add(c.a.id); used.add(c.b.id); pairs.push([c.a.id, c.b.id]); }
+    return pairs;
+  }
+
   /* ---------------- Categories ---------------- */
   const DEFAULT_CATEGORIES = [
     { id: 'food', name: 'Food & drink', color: '#ff7a45' },
@@ -910,7 +931,7 @@
     return 'other';
   }
 
-  const api = { parseWithProfile, suggestProfile, scoreReading, parseAnyDate, refDateFromTexts, parseStatementGeneric, parseStatementAuto, groupRows, parseScreenshot, parseScreenshotEx, balanceBreaks, parseStatement, pdfItemsToRows, findDuplicates, guessCategory, normKey,
+  const api = { pairTransfers, parseWithProfile, suggestProfile, scoreReading, parseAnyDate, refDateFromTexts, parseStatementGeneric, parseStatementAuto, groupRows, parseScreenshot, parseScreenshotEx, balanceBreaks, parseStatement, pdfItemsToRows, findDuplicates, guessCategory, normKey,
     DEFAULT_CATEGORIES, OLD_COLOURS, monthIndex, findDate, round2 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Parsers = api;

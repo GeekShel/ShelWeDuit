@@ -390,3 +390,5 @@ h1, h2, h3, .balance-bar .val, .hero .big, .hero .in, .month-nav h1, #lock h1, .
 .balance-bar { border-radius: 0 0 24px 24px; }
 .card { border-radius: 22px; }
 .lock-credit { color: #9FB0CB; }
+
+.tx .own { color: var(--navy-2); font-weight: 700; }

@@ -230,6 +230,7 @@
     }
     for (const t of S.txns) if (!t.accountId) t.accountId = S.accounts[0].id;
     if (!S.layouts) S.layouts = {};
+    applyTransfers();
     for (const c of P.DEFAULT_CATEGORIES) {
       const have = S.categories.find((x) => x.id === c.id);
       if (!have) S.categories.splice(Math.max(0, S.categories.length - 1), 0, { ...c, counts: c.id !== 'income' });
@@ -370,7 +371,7 @@
     badge.className = 'bal-badge ' + (lvl || 'hidden');
     badge.textContent = lvl === 'crit' ? 'Below critical limit' : lvl === 'warn' ? 'Below warning limit' : '';
     $('#balSub').textContent = b.multi
-      ? `Total of ${b.parts.length} accounts · tap for details`
+      ? `Total of ${b.parts.length} account${b.parts.length === 1 ? '' : 's'} · tap for details`
       : b.stale ? `As of ${niceDate(b.asOf)}. Add a website screenshot or a starting balance to bring it up to date.`
         : `As of ${niceDate(b.asOf)}` + (b.estimated ? ' · worked out from your entries' : b.source === 'start' ? ' · your starting balance' : ' · from your bank');
   }
@@ -388,7 +389,20 @@
   }
 
   /* ================= Periods: calendar month or pay cycle ================= */
-  const counts = (t) => t.dir === 'out' && catById(t.category).counts !== false;
+  // A move between your own accounts is money out of one and money in to the other, so it's left out of combined totals.
+  const counts = (t) => t.dir === 'out' && !t.internal && catById(t.category).counts !== false;
+  const isIn = (t) => t.dir === 'in' && !t.internal;
+  function applyTransfers() {
+    if (!S) return;
+    for (const t of S.txns) if (t.internalMode !== 'manual' && t.internalMode !== 'off') { delete t.internal; delete t.pair; delete t.internalMode; }
+    if (S.accounts.length < 2) return;
+    const free = S.txns.filter((t) => !t.internalMode);
+    for (const [o, i] of P.pairTransfers(free)) {
+      const a = S.txns.find((t) => t.id === o), b = S.txns.find((t) => t.id === i);
+      Object.assign(a, { internal: true, pair: b.id, internalMode: 'auto' }); Object.assign(b, { internal: true, pair: a.id, internalMode: 'auto' });
+    }
+    // a manual pair whose partner was deleted stays marked on its own
+  }
   const isSalary = (t) => (t.salary === true) || (t.salary !== false && t.dir === 'in' && /PAYROLL|SALARY|GAJI/i.test(`${t.desc} ${t.detail}`));
   function salaryDates() { return [...new Set(S.txns.filter(isSalary).map((t) => t.date))].sort(); }
   function payDay() {
@@ -436,7 +450,7 @@
     const p = periodFor(ui.anchor);
     const list = inPeriod(p);
     const spent = list.filter(counts).reduce((s, t) => s + t.amount, 0);
-    const inn = list.filter((t) => t.dir === 'in').reduce((s, t) => s + t.amount, 0);
+    const inn = list.filter(isIn).reduce((s, t) => s + t.amount, 0);
     const cycle = S.settings.periodMode === 'cycle';
     const bal = computeBalance();
     const { warnLimit: wl, critLimit: cl } = S.settings;
@@ -461,12 +475,12 @@
     // daily in/out
     const dayList = []; for (let d = p.start; d <= p.end; d = addDays(d, 1)) dayList.push(d);
     const dOut = dayList.map((d) => list.filter((t) => counts(t) && t.date === d).reduce((s, t) => s + t.amount, 0));
-    const dIn = dayList.map((d) => list.filter((t) => t.dir === 'in' && t.date === d).reduce((s, t) => s + t.amount, 0));
+    const dIn = dayList.map((d) => list.filter((t) => isIn(t) && t.date === d).reduce((s, t) => s + t.amount, 0));
 
     // trend (6 periods)
     const periods = [p]; while (periods.length < 6) periods.unshift(prevPeriod(periods[0]));
     const tOut = periods.map((q) => inPeriod(q).filter(counts).reduce((s, t) => s + t.amount, 0));
-    const tIn = periods.map((q) => inPeriod(q).filter((t) => t.dir === 'in').reduce((s, t) => s + t.amount, 0));
+    const tIn = periods.map((q) => inPeriod(q).filter(isIn).reduce((s, t) => s + t.amount, 0));
 
     const series = balanceSeries(p.start, p.end);
     const hasSeries = series.some((s) => s.v != null);
@@ -845,6 +859,7 @@
         }
       }
       S.settings.lastAccount = R.account;
+      const pairedBefore = new Set(S.txns.filter((t) => t.internal).map((t) => t.id));
       let added = 0;
       for (const it of R.items) {
         if (!it.include) continue;
@@ -854,9 +869,12 @@
         if (it.category !== it.guess) S.rules[P.normKey(it.desc)] = it.category;
         added++;
       }
+      applyTransfers();
+      const newPairs = S.txns.filter((t) => t.internal && !pairedBefore.has(t.id) && t.dir === 'out').length;
       await saveState();
       ui.review = null;
       busy = false;
+      if (newPairs) setTimeout(() => toast(`⇄ Found ${newPairs} transfer${newPairs === 1 ? '' : 's'} between your accounts. They won't count as spending.`), 2600);
       toast(`Nice, all saved! ${added} transaction${added === 1 ? '' : 's'} added.`, true);
       const b = computeBalance(); const lvl = b && alertLevel(b.value);
       if (lvl) setTimeout(() => toast(lvl === 'crit' ? `Careful! Balance ${fmt(b.value)} is below your critical limit.` : `Steady lah, balance ${fmt(b.value)} is below your warning limit.`), 2600);
@@ -1216,8 +1234,10 @@
       ${F.from ? `<button class="chip" id="fPeriod">${esc(F.label || F.from + ' – ' + F.to)} ✕</button>` : ''}
       <div class="tiny" style="margin:0 4px 4px">${list.length} transaction${list.length === 1 ? '' : 's'} · net ${tot < 0 ? '−' : '+'}${fmt(Math.abs(tot))}</div>
       ${list.length ? [...groups.entries()].map(([d, ts]) => {
-        const out = ts.filter((t) => t.dir === 'out').reduce((s, t) => s + t.amount, 0);
-        const inn = ts.filter((t) => t.dir === 'in').reduce((s, t) => s + t.amount, 0);
+        // With all accounts shown, moves between your own accounts cancel out, so they're left out of In and Spent.
+        const keep = (t) => F.acct || !t.internal;
+        const out = ts.filter((t) => t.dir === 'out' && keep(t)).reduce((s, t) => s + t.amount, 0);
+        const inn = ts.filter((t) => t.dir === 'in' && keep(t)).reduce((s, t) => s + t.amount, 0);
         const b = eod.get(d);
         const lvl = b != null && alertLevel(b);
         return `<div class="day-h"><div class="dh-top"><span>${niceDate(d)}</span><span class="dh-bal ${lvl || ''}">${b != null ? `Balance <b class="num">${fmt(b)}</b>` : ''}</span></div>
@@ -1231,10 +1251,14 @@
     $('#fDir').onchange = (e) => { F.dir = e.target.value; renderTx(); };
     $$('.tx', v).forEach((r) => r.addEventListener('click', () => editTx(r.dataset.id)));
   }
+  function otherAcct(t) {
+    const p = t.pair && S.txns.find((x) => x.id === t.pair);
+    return p ? acctOf(p.accountId).name : 'your other account';
+  }
   function txRow(t) {
     const c = catById(t.category);
-    return `<div class="tx" data-id="${t.id}"><div class="dot" style="background:${c.color}">${esc(c.name.slice(0, 1))}</div>
-      <div class="mid"><div class="d1">${esc(t.desc)}</div><div class="d2">${esc(c.name)}${t.detail ? ' · ' + esc(t.detail) : ''}</div></div>
+    return `<div class="tx" data-id="${t.id}"><div class="dot" style="background:${t.internal ? 'var(--navy-2)' : c.color}">${t.internal ? '⇄' : esc(c.name.slice(0, 1))}</div>
+      <div class="mid"><div class="d1">${esc(t.desc)}</div><div class="d2">${t.internal ? `<span class="own">${t.dir === 'out' ? 'To' : 'From'} ${esc(otherAcct(t))}</span>` : esc(c.name)}${t.detail ? ' · ' + esc(t.detail) : ''}</div></div>
       <div class="amt num ${t.dir}">${t.dir === 'out' ? '−' : '+'}${fmt(t.amount)}</div></div>`;
   }
   function editTx(id) {
@@ -1248,6 +1272,9 @@
       <label class="field"><span>Category</span><select id="eCat">${S.categories.map((c) => `<option value="${c.id}" ${c.id === t.category ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
       <label class="field"><span>Notes</span><input type="text" id="eNote" value="${esc(t.detail)}"></label>
       ${S.accounts.length > 1 ? `<label class="field"><span>Account</span><select id="eAcct">${S.accounts.map((a) => `<option value="${a.id}" ${a.id === t.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>` : ''}
+      ${S.accounts.length > 1 ? (t.internal
+        ? `<div class="banner info" style="margin-bottom:12px">⇄ <div><b>Transfer between your accounts</b><br>${t.dir === 'out' ? `${esc(acctOf(t.accountId).name)} → ${esc(otherAcct(t))}` : `${esc(otherAcct(t))} → ${esc(acctOf(t.accountId).name)}`}. It moves your balance between accounts but isn't counted as spending or money in.</div><button id="eNotOwn">Not a transfer</button></div>`
+        : `<label class="row small" style="margin-bottom:12px"><input type="checkbox" id="eOwn" style="width:20px;height:20px;accent-color:var(--navy)"> This is a transfer between my accounts</label>`) : ''}
       <label class="row small" style="margin-bottom:12px"><input type="checkbox" id="eSal" ${isSalary(t) ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--navy)"> This is my salary (starts a new pay cycle)</label>
       ${t.balance != null ? `<div class="tiny" style="margin-bottom:12px">Bank balance after this: ${fmt(t.balance)}</div>` : ''}
       ${file ? `<button class="btn block" id="eFile" style="margin-bottom:10px">View the ${file.kind === 'pdf' ? 'statement' : 'screenshot'} (${esc(file.name)})</button>` : ''}
@@ -1255,6 +1282,11 @@
     let dir = t.dir;
     $$('#eDir button').forEach((b) => b.onclick = () => { dir = b.dataset.dir; $$('#eDir button').forEach((x) => x.classList.toggle('on', x === b)); });
     $('#eFile') && ($('#eFile').onclick = () => viewFile(file.id));
+    $('#eNotOwn') && ($('#eNotOwn').onclick = async () => {
+      const other = t.pair && S.txns.find((x) => x.id === t.pair);
+      for (const x of [t, other].filter(Boolean)) { x.internal = false; x.internalMode = 'off'; delete x.pair; }
+      await saveState(); closeSheet(); render(); toast('Got it. It now counts as normal money in and out.');
+    });
     $('#eSave').onclick = async () => {
       const newCat = $('#eCat').value;
       Object.assign(t, { desc: $('#eDesc').value.trim() || t.desc, date: $('#eDate').value || t.date, amount: P.round2(parseFloat($('#eAmt').value) || t.amount), dir, category: newCat, detail: $('#eNote').value });
@@ -1263,11 +1295,19 @@
       const sal = $('#eSal').checked;
       const auto = t.dir === 'in' && /PAYROLL|SALARY|GAJI/i.test(`${t.desc} ${t.detail}`);
       t.salary = sal === auto ? undefined : sal;
+      if ($('#eOwn') && $('#eOwn').checked) {
+        // find the matching entry in another account, if there is one
+        const pool = S.txns.filter((x) => x.id === t.id || (!x.internal && x.internalMode !== 'off'));
+        const pair = P.pairTransfers(pool).find(([o, i]) => o === t.id || i === t.id);
+        t.internal = true; t.internalMode = 'manual';
+        if (pair) { const other = S.txns.find((x) => x.id === (pair[0] === t.id ? pair[1] : pair[0])); Object.assign(other, { internal: true, internalMode: 'manual', pair: t.id }); t.pair = other.id; }
+      }
+      applyTransfers();
       await saveState(); closeSheet(); render(); toast('Saved.', true);
     };
     $('#eDel').onclick = async () => {
       if (!(await confirmBox('Delete this transaction?', `${t.desc} · ${fmt(t.amount)}`, 'Delete'))) return;
-      S.txns = S.txns.filter((x) => x.id !== id); await saveState(); closeSheet(); render(); toast('Deleted.');
+      S.txns = S.txns.filter((x) => x.id !== id); applyTransfers(); await saveState(); closeSheet(); render(); toast('Deleted.');
     };
   }
 
