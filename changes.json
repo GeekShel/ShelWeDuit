@@ -1,15 +1,35 @@
 {
   "note": "What's new in each version. Shown on the PIN screen when an update is ready. Newest first; keep each line short.",
   "releases": [
-    { "version": "2.0", "date": "3 Dec 2026", "notes": [
-      "Settings now opens as its own full page",
-      "The back button or swipe goes back a step instead of closing the app",
-      "New Features section to switch extras on or off",
-      "You choose when to update, with a summary of what's new"
-    ] },
-    { "version": "1.13", "date": "2 Dec 2026", "notes": [
-      "Version number on the PIN screen",
-      "Category lists sorted A to Z"
-    ] }
+    {
+      "version": "2.1",
+      "date": "4 Dec 2026",
+      "notes": [
+        "Category budgets with suggested amounts and friendly nudges",
+        "Upcoming bill reminders on Home",
+        "Monthly recap with missions, badges and streaks",
+        "Savings goals linked to your accounts",
+        "Export to Excel or CSV, plus a tax relief helper",
+        "Switch any of these on or off in Settings → Features"
+      ]
+    },
+    {
+      "version": "2.0",
+      "date": "3 Dec 2026",
+      "notes": [
+        "Settings now opens as its own full page",
+        "The back button or swipe goes back a step instead of closing the app",
+        "New Features section to switch extras on or off",
+        "You choose when to update, with a summary of what's new"
+      ]
+    },
+    {
+      "version": "1.13",
+      "date": "2 Dec 2026",
+      "notes": [
+        "Version number on the PIN screen",
+        "Category lists sorted A to Z"
+      ]
+    }
   ]
 }

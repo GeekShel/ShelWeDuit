@@ -231,6 +231,7 @@
     }
     for (const t of S.txns) if (!t.accountId) t.accountId = S.accounts[0].id;
     if (!S.layouts) S.layouts = {};
+    XS();
     for (const c of P.DEFAULT_CATEGORIES) {
       const have = S.categories.find((x) => x.id === c.id);
       if (!have) S.categories.splice(Math.max(0, S.categories.length - 1), 0, { ...c, counts: c.id !== 'income' && c.id !== 'interbank' });
@@ -267,6 +268,8 @@
     ui.anchor = null;
     Nav.guard();
     render();
+    loadRelief();
+    setTimeout(() => { if (KEY && S) maybeRecap(); }, 1200);
     setTimeout(warmUpOcr, 2500);
   }
 
@@ -568,6 +571,433 @@
     return S.txns.reduce((m, t) => (t.date > m ? t.date : m), '');
   }
 
+  /* ================= Extras (version 2.1) =================
+     Budgets, bill reminders, recap with missions and badges, savings goals, export and the tax helper.
+     Each can be switched off in Settings → Features. Everything is worked out on the phone from your own entries. */
+  const XS = () => {
+    if (!S.extras) S.extras = {};
+    const x = S.extras;
+    for (const [k, v] of Object.entries({ budgets: {}, nudged: {}, billsIgnore: {}, goals: [], missions: {}, results: {}, badges: {}, recapSeen: {} })) if (x[k] === undefined) x[k] = v;
+    return x;
+  };
+  const roundUp10 = (n) => Math.max(10, Math.ceil(n / 10) * 10);
+  const inRange = (p) => S.txns.filter((t) => t.date >= p.start && t.date <= p.end);
+  const spentIn = (p, cat) => inRange(p).filter((t) => counts(t) && (!cat || t.category === cat)).reduce((s, t) => s + t.amount, 0);
+  const moneyIn = (p) => inRange(p).filter((t) => t.dir === 'in' && !t.internal).reduce((s, t) => s + t.amount, 0);
+  const curPeriod = () => periodFor(todayISO());
+  const firstDate = () => S.txns.reduce((m, t) => (!m || t.date < m ? t.date : m), '');
+  // up to 3 complete periods before p that have any entries
+  function pastPeriods(p, n = 3) {
+    const out = []; let q = prevPeriod(p); const first = firstDate();
+    while (out.length < n && first && q.end >= first) { if (q.start >= first || inRange(q).length) out.push(q); q = prevPeriod(q); }
+    return out;
+  }
+  const spendCats = () => S.categories.filter((c) => c.counts !== false && !['income', 'interbank'].includes(c.id));
+  function bar(pct, cls = '') { return `<div class="xbar ${cls}"><i style="width:${Math.max(2, Math.min(100, pct))}%"></i></div>`; }
+
+  /* ----- Category budgets ----- */
+  function suggestBudget(cat) {
+    const past = pastPeriods(curPeriod());
+    if (!past.length) return null;
+    const avg = past.reduce((s, q) => s + spentIn(q, cat), 0) / past.length;
+    return avg > 0 ? roundUp10(avg) : null;
+  }
+  function budgetRows(p) {
+    const B = XS().budgets;
+    return Object.entries(B).filter(([, v]) => v > 0).map(([cat, lim]) => { const sp = spentIn(p, cat); return { cat, lim, sp, pct: (sp / lim) * 100 }; })
+      .sort((a, b) => b.pct - a.pct);
+  }
+  function budgetsCard(p) {
+    if (!featureOn('budgets')) return '';
+    const rows = budgetRows(p);
+    if (!rows.length) return `<div class="card xcard"><h2>Budgets</h2><div class="small muted">Set a monthly limit for each category. I'll suggest amounts from your usual spending, so it only takes a minute.</div><button class="btn primary block" id="xBudSet" style="margin-top:10px">Set budgets</button></div>`;
+    const over = rows.filter((r) => r.pct > 100).length;
+    return `<div class="card xcard"><div class="row between"><h2>Budgets</h2><button class="link" id="xBudSet">Edit</button></div>
+      ${over ? `<div class="tiny" style="color:var(--spend);margin:-4px 0 8px">${over} over budget</div>` : ''}
+      ${rows.map((r) => { const c = catById(r.cat); const cls = r.pct > 100 ? 'over' : r.pct >= 80 ? 'warn' : 'ok';
+        return `<div class="xrow"><div class="row between small"><span><span class="sw" style="background:${c.color}"></span>${esc(capWords(c.name))}</span><span class="num">${fmt0(r.sp)} <span class="muted">of ${fmt0(r.lim)}</span></span></div>
+          ${bar(r.pct, cls)}<div class="tiny ${cls === 'over' ? 'xover' : 'muted'}">${r.pct > 100 ? `${fmt0(r.sp - r.lim)} over` : `${fmt0(r.lim - r.sp)} left`}</div></div>`; }).join('')}</div>`;
+  }
+  function openBudgets() {
+    const B = XS().budgets;
+    const cats = spendCats();
+    const sug = Object.fromEntries(cats.map((c) => [c.id, suggestBudget(c.id)]));
+    const anySug = Object.values(sug).some(Boolean);
+    openSheet(`<h3>Budgets</h3><p class="tiny" style="margin:-6px 0 10px">A limit for each ${S.settings.periodMode === 'cycle' ? 'pay cycle' : 'month'}. Leave a box empty for no budget.${anySug ? ' Suggestions come from your last few months.' : ''}</p>
+      ${anySug ? '<button class="btn block" id="xSugAll" style="margin-bottom:10px">✨ Use all suggestions</button>' : ''}
+      <div class="set">${cats.sort((a, b) => (FIXED.includes(a.id) - FIXED.includes(b.id)) || (sug[b.id] || 0) - (sug[a.id] || 0)).map((c) => `<div class="set-row"><span class="sw" style="background:${c.color}"></span><div class="grow"><b>${esc(capWords(c.name))}</b>${sug[c.id] ? `<div class="tiny">Usually about ${fmt0(sug[c.id])}${FIXED.includes(c.id) ? ' · fixed cost, optional' : ''}</div>` : ''}</div>
+        <input type="number" inputmode="decimal" min="0" step="10" data-bud="${c.id}" placeholder="${sug[c.id] ? sug[c.id] : 'None'}" value="${B[c.id] || ''}" style="max-width:110px"></div>`).join('')}</div>
+      <button class="btn primary block" id="xBudSave" style="margin-top:12px">Save budgets</button>`);
+    // fixed costs like loans and school fees don't need a budget, so "Use all suggestions" skips them
+    $('#xSugAll') && ($('#xSugAll').onclick = () => $$('[data-bud]').forEach((i) => { if (sug[i.dataset.bud] && !FIXED.includes(i.dataset.bud)) i.value = sug[i.dataset.bud]; }));
+    $('#xBudSave').onclick = async () => {
+      const nb = {}; $$('[data-bud]').forEach((i) => { const v = parseFloat(i.value); if (v > 0) nb[i.dataset.bud] = Math.round(v * 100) / 100; });
+      XS().budgets = nb; await saveState(); closeSheet(); render(); toast(Object.keys(nb).length ? 'Budgets saved. Steady lah!' : 'Budgets cleared.', true);
+    };
+  }
+  // A friendly nudge when a budget reaches 80% or goes over in the current period (once each).
+  function budgetNudges() {
+    if (!featureOn('budgets')) return false;
+    const p = curPeriod(); const N = XS().nudged; const seen = N[p.start] || (N[p.start] = {});
+    let msg = null, changed = false;
+    for (const r of budgetRows(p)) {
+      const lvl = r.pct > 100 ? 100 : r.pct >= 80 ? 80 : 0;
+      if (lvl && (seen[r.cat] || 0) < lvl) {
+        seen[r.cat] = lvl; changed = true;
+        const n = capWords(catById(r.cat).name);
+        msg = lvl === 100 ? `Alamak! ${n} is ${fmt0(r.sp - r.lim)} over its ${fmt0(r.lim)} budget.` : `Steady lah! ${n} is at ${Math.round(r.pct)}% of its ${fmt0(r.lim)} budget.`;
+      }
+    }
+    for (const k of Object.keys(N)) if (k < addDays(p.start, -120)) delete N[k];
+    if (msg) setTimeout(() => toast(msg), 900);
+    return changed;
+  }
+
+  /* ----- Bill reminders ----- */
+  const BILL_CATS = ['loans', 'utilities', 'phone', 'education', 'cards', 'giving'];
+  const monthsBetween = (a, b) => (+b.slice(0, 4) - +a.slice(0, 4)) * 12 + (+b.slice(5, 7) - +a.slice(5, 7));
+  function addMonths(iso, n, day) {
+    const [y, m] = iso.split('-').map(Number); const dt = new Date(y, m - 1 + n, 1);
+    const dim = new Date(dt.getFullYear(), dt.getMonth() + 1, 0).getDate();
+    return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(Math.min(day, dim))}`;
+  }
+  function detectBills() {
+    const groups = new Map();
+    for (const t of S.txns) {
+      if (t.dir !== 'out' || t.internal || t.mirror || ['food', 'groceries', 'shopping', 'transport', 'cash'].includes(t.category)) continue;
+      const k = P.normKey(t.desc); if (!k) continue;
+      if (!groups.has(k)) groups.set(k, []); groups.get(k).push(t);
+    }
+    const today = todayISO(); const ignore = XS().billsIgnore; const bills = [];
+    for (const [key, ts] of groups) {
+      if (ignore[key]) continue;
+      // one entry per month (the biggest), oldest first
+      const byMonth = new Map(); for (const t of ts) { const m = t.date.slice(0, 7); if (!byMonth.has(m) || byMonth.get(m).amount < t.amount) byMonth.set(m, t); }
+      const occ = [...byMonth.values()].sort((a, b) => (a.date < b.date ? -1 : 1));
+      if (occ.length < 2) continue;
+      const gaps = occ.slice(1).map((t, i) => monthsBetween(occ[i].date, t.date));
+      const every = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)];
+      if (![1, 3].includes(every) || gaps.filter((g) => g === every).length < gaps.length * 0.6) continue;
+      const billish = BILL_CATS.includes(occ[occ.length - 1].category);
+      if (occ.length < (billish ? 2 : 3)) continue;
+      const amts = occ.map((t) => t.amount).sort((a, b) => a - b); const med = amts[Math.floor(amts.length / 2)];
+      if (occ.slice(-3).some((t) => Math.abs(t.amount - med) > med * 0.25)) continue;
+      const days = occ.map((t) => +t.date.slice(8)).sort((a, b) => a - b); const day = days[Math.floor(days.length / 2)];
+      if (days[days.length - 1] - days[0] > 10 && occ.length < 4) continue;
+      const last = occ[occ.length - 1];
+      if (monthsBetween(last.date, today) > every + 1) continue; // stopped
+      const next = addMonths(last.date, every, day);
+      bills.push({ key, name: last.desc, amount: last.amount, every, day, cat: last.category, last: last.date, next, inDays: dayGap(today, next), accountId: last.accountId });
+    }
+    return bills.sort((a, b) => (a.next < b.next ? -1 : 1));
+  }
+  const dueLabel = (b) => (b.inDays < 0 ? `${-b.inDays} day${b.inDays === -1 ? '' : 's'} late?` : b.inDays === 0 ? 'Due today' : b.inDays === 1 ? 'Due tomorrow' : `In ${b.inDays} days`);
+  function billsCard() {
+    if (!featureOn('bills')) return '';
+    const all = detectBills(); const soon = all.filter((b) => b.inDays <= 10 && b.inDays >= -7);
+    if (!all.length) return '';
+    return `<div class="card xcard"><div class="row between"><h2>Upcoming bills</h2><button class="link" id="xBills">All ${all.length}</button></div>
+      ${soon.length ? soon.map((b) => `<div class="xbill ${b.inDays <= 3 ? 'hot' : ''}"><span class="sw" style="background:${catById(b.cat).color}"></span><div class="grow"><b>${esc(b.name)}</b><div class="tiny">${niceDate(b.next, false)}${S.accounts.length > 1 ? ' · ' + esc(acctShort(acctOf(b.accountId))) : ''}</div></div><div style="text-align:right"><div class="num"><b>${fmt(b.amount)}</b></div><div class="tiny xdue">${dueLabel(b)}</div></div></div>`).join('')
+        : `<div class="small muted">Nothing due in the next 10 days. Next: ${esc(all[0].name)} on ${niceDate(all[0].next, false)}.</div>`}</div>`;
+  }
+  function openBills() {
+    const all = detectBills(); const ign = XS().billsIgnore;
+    openSheet(`<h3>Your regular bills</h3><p class="tiny" style="margin:-6px 0 10px">Found from payments that repeat every month or every 3 months. The app reminds you on Home when one is due within 10 days.</p>
+      <div class="set">${all.map((b) => `<div class="set-row"><div class="grow"><b>${esc(b.name)}</b><div class="tiny">${fmt(b.amount)} · ${b.every === 1 ? 'monthly' : 'every 3 months'} · next ${niceDate(b.next, false)}</div></div><button class="btn" data-ign="${esc(b.key)}" style="padding:6px 10px">Not a bill</button></div>`).join('') || '<div class="set-row tiny">No regular bills found yet. They show up once a payment repeats.</div>'}</div>
+      ${Object.keys(ign).length ? `<button class="btn block" id="xBillsReset" style="margin-top:10px">Show ${Object.keys(ign).length} hidden again</button>` : ''}`);
+    $$('[data-ign]').forEach((b) => b.onclick = async () => { ign[b.dataset.ign] = 1; await saveState(); openBills(); render(); });
+    $('#xBillsReset') && ($('#xBillsReset').onclick = async () => { XS().billsIgnore = {}; await saveState(); openBills(); render(); });
+  }
+
+  /* ----- Missions, recap, badges and streaks ----- */
+  const FIXED = ['loans', 'cards', 'education', 'interbank', 'income', 'transfers'];
+  function makeMissions(p) {
+    const past = pastPeriods(p);
+    if (!past.length) return [];
+    const avgCat = new Map();
+    for (const q of past) for (const t of inRange(q).filter(counts)) if (!FIXED.includes(t.category)) avgCat.set(t.category, (avgCat.get(t.category) || 0) + t.amount / past.length);
+    const top = [...avgCat.entries()].sort((a, b) => b[1] - a[1]);
+    const avgTotal = past.reduce((s, q) => s + spentIn(q), 0) / past.length;
+    const ms = [];
+    if (top[0] && top[0][1] >= 30) ms.push({ id: 'cat1', type: 'cat', cat: top[0][0], target: roundUp10(top[0][1] * 0.9) });
+    if (top[1] && top[1][1] >= 30) ms.push({ id: 'cat2', type: 'cat', cat: top[1][0], target: roundUp10(top[1][1] * 0.9) });
+    if (avgTotal > 0) ms.push({ id: 'total', type: 'total', target: roundUp10(avgTotal * 0.95) });
+    ms.push({ id: 'upload', type: 'upload' });
+    return ms.slice(0, 3);
+  }
+  function missionsFor(p) {
+    const M = XS().missions;
+    if (!M[p.start]) { const ms = makeMissions(p); if (!ms.length) return []; M[p.start] = ms; }
+    return M[p.start];
+  }
+  const weeksOf = (p) => { const w = []; for (let d = p.start; d <= p.end; d = addDays(d, 7)) w.push([d, addDays(d, 6) > p.end ? p.end : addDays(d, 6)]); return w; };
+  const isoOf = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+  function missionState(m, p, final) {
+    if (m.type === 'upload') {
+      const ups = new Set(S.txns.filter((t) => t.addedAt).map((t) => isoOf(t.addedAt)));
+      const wk = weeksOf(p).filter(([a]) => final || a <= todayISO());
+      const hit = wk.filter(([a, b]) => [...ups].some((u) => u >= a && u <= b)).length;
+      return { title: 'Upload at least once every week', val: hit, of: weeksOf(p).length, pct: (hit / weeksOf(p).length) * 100, done: final ? hit >= weeksOf(p).length : hit >= wk.length, label: `${hit} of ${weeksOf(p).length} weeks` };
+    }
+    const sp = m.type === 'cat' ? spentIn(p, m.cat) : spentIn(p);
+    const name = m.type === 'cat' ? capWords(catById(m.cat).name) : 'everything';
+    return { title: m.type === 'cat' ? `Keep ${name} under ${fmt0(m.target)}` : `Spend less than ${fmt0(m.target)} in total`, val: sp, of: m.target, pct: (sp / m.target) * 100,
+      done: sp <= m.target, label: sp <= m.target ? `${fmt0(m.target - sp)} to spare` : `${fmt0(sp - m.target)} over` };
+  }
+  function streak() {
+    const R = XS().results; let n = 0; let q = prevPeriod(curPeriod());
+    while (R[q.start] && R[q.start].total > 0 && R[q.start].done >= Math.min(2, R[q.start].total)) { n++; q = prevPeriod(q); }
+    return n;
+  }
+  const BADGES = [
+    { id: 'first', icon: '📸', name: 'First upload', how: 'Save your first transactions' },
+    { id: 'planner', icon: '🧮', name: 'Budget planner', how: 'Set your budgets' },
+    { id: 'boss', icon: '🏆', name: 'Budget boss', how: 'Keep every budget in a month or pay cycle' },
+    { id: 'green', icon: '🌱', name: 'In the green', how: 'Get more money in than you spend in a month or pay cycle' },
+    { id: 'mission', icon: '🎯', name: 'Mission complete', how: 'Finish every mission in a month or pay cycle' },
+    { id: 'streak3', icon: '🔥', name: 'On a roll', how: 'Finish missions 3 times in a row' },
+    { id: 'dream', icon: '💭', name: 'Dream big', how: 'Create a savings goal' },
+    { id: 'goal', icon: '🎉', name: 'Goal getter', how: 'Reach a savings goal' },
+    { id: 'banks', icon: '🏦', name: 'Bank juggler', how: 'Track two or more banks' },
+    { id: 'safe', icon: '💾', name: 'Safe keeper', how: 'Make a backup' },
+  ];
+  function checkBadges() {
+    const X = XS(); const got = X.badges; const fresh = [];
+    const give = (id, ok) => { if (ok && !got[id]) { got[id] = todayISO(); fresh.push(id); } };
+    give('first', S.txns.length > 0);
+    give('planner', Object.keys(X.budgets).length > 0);
+    give('dream', X.goals.length > 0);
+    give('goal', X.goals.some((g) => goalProgress(g).saved >= g.target));
+    give('banks', new Set(S.txns.map((t) => t.accountId)).size >= 2);
+    give('safe', !!S.settings.lastBackup);
+    for (const r of Object.values(X.results)) { give('boss', r.budgetsKept); give('green', r.net > 0); give('mission', r.total > 0 && r.done === r.total); }
+    give('streak3', streak() >= 3);
+    return fresh;
+  }
+  function missionsCard(p) {
+    if (!featureOn('recap')) return '';
+    const cur = curPeriod();
+    if (p.start !== cur.start) return '';
+    const ms = missionsFor(p); const st = streak(); const nb = Object.keys(XS().badges).length;
+    const head = `<div class="row between"><h2>Missions</h2><span class="small">${st ? `<span class="xstreak">🔥 ${st} in a row</span> ` : ''}<button class="link" id="xBadges">🏅 ${nb}/${BADGES.length}</button></span></div>`;
+    if (!ms.length) return `<div class="card xcard">${head}<div class="small muted">Missions start after your first full ${S.settings.periodMode === 'cycle' ? 'pay cycle' : 'month'} of entries, so they're based on your own spending.</div></div>`;
+    return `<div class="card xcard">${head}${ms.map((m) => { const s = missionState(m, p, false);
+      return `<div class="xrow"><div class="row between small"><span>${s.done ? '✅' : '🎯'} ${esc(s.title)}</span></div>${bar(s.pct, m.type === 'upload' ? 'ok' : s.pct > 100 ? 'over' : s.pct >= 85 ? 'warn' : 'ok')}<div class="tiny muted">${s.label}</div></div>`; }).join('')}
+      ${XS().recapSeen[prevPeriod(p).start] ? '<button class="link" id="xRecapAgain" style="margin-top:6px">See last recap</button>' : ''}</div>`;
+  }
+  function openBadges() {
+    const got = XS().badges;
+    openSheet(`<h3>Badges</h3><p class="tiny" style="margin:-6px 0 10px">${Object.keys(got).length} of ${BADGES.length} collected.</p>
+      <div class="xbadges">${BADGES.map((b) => `<div class="xbadge ${got[b.id] ? 'got' : ''}"><div class="ic">${got[b.id] ? b.icon : '🔒'}</div><b>${esc(b.name)}</b><div class="tiny">${got[b.id] ? 'Earned ' + niceDate(got[b.id], false) : esc(b.how)}</div></div>`).join('')}</div>`);
+  }
+  // Work out how the last month or pay cycle went, save the result, and show the recap.
+  function recapFor(p) {
+    const X = XS();
+    const spent = spentIn(p), inn = moneyIn(p), before = prevPeriod(p), spentBefore = spentIn(before);
+    // biggest everyday category (fixed costs like loans are left out, since they rarely change)
+    const byCat = new Map(); for (const t of inRange(p).filter(counts)) if (!FIXED.includes(t.category)) byCat.set(t.category, (byCat.get(t.category) || 0) + t.amount);
+    const top = [...byCat.entries()].sort((a, b) => b[1] - a[1])[0];
+    const topBefore = top ? spentIn(before, top[0]) : 0;
+    // missions for that period, worked out now if the app wasn't opened during it
+    const ms = X.missions[p.start] || (X.missions[p.start] = makeMissions(p));
+    const res = ms.map((m) => ({ m, s: missionState(m, p, true) }));
+    const rows = budgetRows(p);
+    X.results[p.start] = { done: res.filter((r) => r.s.done).length, total: res.length, net: inn - spent, budgetsKept: rows.length >= 3 && rows.every((r) => r.pct <= 100) };
+    return { p, spent, inn, spentBefore, top, topBefore, res, rows };
+  }
+  function showRecap(R) {
+    const good = R.inn >= R.spent || (R.spentBefore && R.spent < R.spentBefore);
+    const ch = R.spentBefore ? Math.round(((R.spent - R.spentBefore) / R.spentBefore) * 100) : null;
+    const tch = R.top && R.topBefore ? Math.round(((R.top[1] - R.topBefore) / R.topBefore) * 100) : null;
+    const diff = (c) => (c === 0 ? 'about the same as before' : c < 0 ? `${Math.abs(c)}% less than before` : `${c}% more than before`);
+    const fresh = checkBadges();
+    openSheet(`<div class="xrecap ${good ? 'good' : ''}">${good ? '<div class="confetti">' + Array.from('🪙✨🎉🪙✨').map((c, i) => `<span style="left:${8 + i * 19}%;animation-delay:${i * 0.15}s">${c}</span>`).join('') + '</div>' : ''}
+      <div class="xr-coin">${coinSVG(good ? 'cheer' : 'worried', 84)}</div>
+      <h3>${esc(R.p.label)} recap</h3>
+      <p class="small">${good ? 'Nice one! ' : 'Steady lah, next one can be better. '}${ch == null ? '' : `You spent ${diff(ch)}.`}</p>
+      <div class="xr-grid"><div><span class="tiny">Spent</span><b class="num">${fmt0(R.spent)}</b></div><div><span class="tiny">Money in</span><b class="num">${fmt0(R.inn)}</b></div><div><span class="tiny">Net</span><b class="num ${R.inn - R.spent >= 0 ? 'in' : 'out'}">${R.inn - R.spent >= 0 ? '+' : '−'}${fmt0(Math.abs(R.inn - R.spent))}</b></div></div>
+      ${R.top ? `<p class="small">Biggest category: <b>${esc(capWords(catById(R.top[0]).name))}</b>, ${fmt0(R.top[1])}${tch == null ? '' : ` (${diff(tch)})`}.</p>` : ''}
+      ${R.rows.length ? `<p class="small">Budgets kept: <b>${R.rows.filter((r) => r.pct <= 100).length} of ${R.rows.length}</b>.</p>` : ''}
+      ${R.res.length ? `<div class="xr-ms">${R.res.map((r) => `<div>${r.s.done ? '✅' : '❌'} ${esc(r.s.title)}</div>`).join('')}</div>` : ''}
+      ${fresh.length ? `<div class="xr-new">${fresh.map((id) => { const b = BADGES.find((x) => x.id === id); return `<span>${b.icon} ${esc(b.name)}</span>`; }).join('')}</div>` : ''}
+      ${streak() ? `<p class="small">🔥 Mission streak: <b>${streak()}</b></p>` : ''}
+      <button class="btn primary block" id="xRecapOk" style="margin-top:12px">${good ? 'Shiok! Next one' : 'OK, next one'}</button></div>`);
+    $('#xRecapOk').onclick = closeSheet;
+  }
+  async function maybeRecap() {
+    if (!featureOn('recap') || !S.txns.length) return;
+    const X = XS(); const last = prevPeriod(curPeriod());
+    if (X.recapSeen[last.start] || !inRange(last).length) return;
+    const R = recapFor(last); X.recapSeen[last.start] = todayISO();
+    await saveState(); showRecap(R);
+  }
+
+  /* ----- Savings goals ----- */
+  const GOAL_ICONS = ['🎯', '✈️', '🏖️', '🚗', '🏠', '🎓', '💍', '📱', '🕌', '🎁', '🛟', '💰'];
+  function goalProgress(g) {
+    const acc = S.accounts.find((a) => a.id === g.accountId);
+    const sharing = XS().goals.filter((x) => x.accountId === g.accountId).length || 1;
+    let growth = 0;
+    const b = acc && accountBalance(acc);
+    if (b && b.value != null && g.startBal != null) growth = b.value - g.startBal;
+    else growth = S.txns.filter((t) => t.accountId === g.accountId && t.date > g.startDate).reduce((s, t) => s + (t.dir === 'in' ? t.amount : -t.amount), 0);
+    const saved = Math.max(0, (g.saved0 || 0) + growth / sharing);
+    return { saved, pct: g.target ? (saved / g.target) * 100 : 0, left: Math.max(0, g.target - saved) };
+  }
+  function goalsCard() {
+    if (!featureOn('goals')) return '';
+    const G = XS().goals;
+    return `<div class="card xcard"><div class="row between"><h2>Savings goals</h2><button class="link" id="xGoalNew">＋ New</button></div>
+      ${G.length ? G.map((g) => { const r = goalProgress(g); const done = r.saved >= g.target;
+        return `<div class="xgoal" data-goal="${g.id}"><div class="row between"><b>${g.icon || '🎯'} ${esc(g.name)}</b><span class="tiny">${S.accounts.length > 1 ? esc(acctShort(acctOf(g.accountId))) : ''}</span></div>
+          ${bar(r.pct, done ? 'done' : 'goal')}<div class="row between tiny"><span class="num">${fmt0(r.saved)} of ${fmt0(g.target)}</span><span>${done ? '🎉 Reached!' : `${fmt0(r.left)} to go · ${Math.floor(r.pct)}%`}</span></div></div>`; }).join('')
+        : '<div class="small muted">Saving for something, like a Raya trip or a new phone? Add a goal and link it to the account you save in.</div>'}</div>`;
+  }
+  function openGoal(id) {
+    const X = XS(); const g = X.goals.find((x) => x.id === id) || { name: '', target: '', accountId: (S.accounts[1] || S.accounts[0]).id, saved0: 0, icon: '🎯' };
+    let icon = g.icon || '🎯';
+    openSheet(`<h3>${id ? 'Edit goal' : 'New savings goal'}</h3>
+      <div class="xicons">${GOAL_ICONS.map((i) => `<button class="${i === icon ? 'on' : ''}" data-ic="${i}">${i}</button>`).join('')}</div>
+      <label class="field"><span>What are you saving for?</span><input type="text" id="gName" value="${esc(g.name)}" placeholder="For example Raya trip"></label>
+      <label class="field"><span>Target amount (MYR)</span><input type="number" inputmode="decimal" id="gTarget" value="${g.target}" placeholder="2000"></label>
+      <label class="field"><span>Saved in which account?</span><select id="gAcct">${S.accounts.map((a) => `<option value="${a.id}" ${a.id === g.accountId ? 'selected' : ''}>${esc(acctLabel(a))}</option>`).join('')}</select></label>
+      <label class="field"><span>Already saved for it (MYR)</span><input type="number" inputmode="decimal" id="gSaved" value="${g.saved0 || ''}" placeholder="0"></label>
+      <p class="tiny" style="margin:-4px 0 12px">Progress grows as that account's balance grows from today. If two goals use the same account, the growth is shared between them.</p>
+      <div class="row">${id ? '<button class="btn danger" id="gDel">Delete</button>' : ''}<span class="spacer"></span><button class="btn primary" id="gSave">Save goal</button></div>`);
+    $$('[data-ic]').forEach((b) => b.onclick = () => { icon = b.dataset.ic; $$('[data-ic]').forEach((x) => x.classList.toggle('on', x === b)); });
+    $('#gSave').onclick = async () => {
+      const name = $('#gName').value.trim(), target = parseFloat($('#gTarget').value);
+      if (!name || !(target > 0)) { toast('Add a name and a target amount.'); return; }
+      const accountId = $('#gAcct').value, saved0 = parseFloat($('#gSaved').value) || 0;
+      if (id) {
+        if (accountId !== g.accountId) { const b = accountBalance(acctOf(accountId)); Object.assign(g, { startBal: b && b.value != null ? b.value : null, startDate: todayISO() }); }
+        Object.assign(g, { name, target, accountId, saved0, icon });
+      } else {
+        const b = accountBalance(acctOf(accountId));
+        X.goals.push({ id: 'g' + uid().slice(0, 8), name, target, accountId, saved0, icon, startDate: todayISO(), startBal: b && b.value != null ? b.value : null });
+      }
+      const fresh = checkBadges(); await saveState(); closeSheet(); render();
+      toast(fresh.includes('dream') ? '🏅 New badge: Dream big!' : 'Goal saved.', true);
+    };
+    $('#gDel') && ($('#gDel').onclick = async () => { if (!(await confirmBox('Delete this goal?', 'Your transactions stay as they are.', 'Delete'))) return; X.goals = X.goals.filter((x) => x.id !== id); await saveState(); closeSheet(); render(); });
+  }
+
+  /* ----- Export ----- */
+  function exportRows(f) {
+    return S.txns.filter((t) => !t.mirror && (!f.from || t.date >= f.from) && (!f.to || t.date <= f.to) && (!f.acct || t.accountId === f.acct) && (!f.cat || t.category === f.cat))
+      .sort(order).map((t) => ({ Date: t.date, Bank: acctLabel(acctOf(t.accountId)), Description: t.desc, Notes: t.detail || '', Category: capWords(catById(t.category).name),
+        'Money in': t.dir === 'in' ? t.amount : '', 'Money out': t.dir === 'out' ? t.amount : '', 'Bank balance': t.balance ?? '',
+        'Between my banks': t.internal ? 'Yes' : '', 'Tax relief': (reliefOf(t).item || {}).name || '' }));
+  }
+  const csvCell = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const toCSV = (rows) => { if (!rows.length) return ''; const h = Object.keys(rows[0]); return '﻿' + [h.join(','), ...rows.map((r) => h.map((k) => csvCell(r[k])).join(','))].join('\r\n'); };
+  // A small real Excel file, built with JSZip (already in the app). Text stays text, amounts stay numbers.
+  async function toXLSX(rows, sheetName) {
+    const xml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const h = rows.length ? Object.keys(rows[0]) : ['No transactions'];
+    const col = (i) => { let s = ''; i++; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
+    const cell = (v, r, c, st) => (typeof v === 'number' ? `<c r="${col(c)}${r}" s="${st || 2}"><v>${v}</v></c>` : v === '' || v == null ? '' : `<c r="${col(c)}${r}" t="inlineStr"${st ? ` s="${st}"` : ''}><is><t xml:space="preserve">${xml(v)}</t></is></c>`);
+    const body = [`<row r="1">${h.map((k, c) => cell(k, 1, c, 1)).join('')}</row>`, ...rows.map((r, i) => `<row r="${i + 2}">${h.map((k, c) => cell(r[k], i + 2, c)).join('')}</row>`)].join('');
+    const widths = h.map((k) => Math.min(48, Math.max(k.length, ...rows.slice(0, 300).map((r) => String(r[k] ?? '').length)) + 2));
+    const z = new JSZip();
+    z.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>');
+    z.file('_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+    z.file('xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${xml(sheetName.slice(0, 31))}" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+    z.file('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>');
+    z.file('xl/styles.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>');
+    z.file('xl/worksheets/sheet1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols><sheetData>${body}</sheetData></worksheet>`);
+    return z.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  }
+  function openExport() {
+    const y = +todayISO().slice(0, 4); const p = periodFor(ui.anchor || todayISO());
+    const ranges = [['period', `${p.label}`, p.start, p.end], ['year', `${y} so far`, `${y}-01-01`, `${y}-12-31`], ['lastyear', `${y - 1}`, `${y - 1}-01-01`, `${y - 1}-12-31`], ['all', 'Everything', '', '']];
+    openSheet(`<h3>Export transactions</h3><p class="tiny" style="margin:-6px 0 10px">Makes a file on this phone that opens in Excel or Google Sheets. Nothing is sent anywhere.</p>
+      <label class="field"><span>Dates</span><select id="exR">${ranges.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select></label>
+      ${S.accounts.length > 1 ? `<label class="field"><span>Bank</span><select id="exA"><option value="">All banks</option>${S.accounts.map((a) => `<option value="${a.id}">${esc(acctLabel(a))}</option>`).join('')}</select></label>` : ''}
+      <label class="field"><span>Category</span><select id="exC"><option value="">All Categories</option>${catOptions('')}</select></label>
+      <div class="tiny" id="exN" style="margin:-4px 0 12px"></div>
+      <div class="row"><button class="btn" id="exCsv">CSV file</button><span class="spacer"></span><button class="btn primary" id="exXlsx">Excel file</button></div>`);
+    const pick = () => { const r = ranges.find((x) => x[0] === $('#exR').value); return { from: r[2], to: r[3], acct: $('#exA') ? $('#exA').value : '', cat: $('#exC').value, label: r[1] }; };
+    const count = () => { $('#exN').textContent = `${exportRows(pick()).length} transactions`; };
+    ['#exR', '#exA', '#exC'].forEach((s) => $(s) && ($(s).onchange = count)); count();
+    const name = (ext) => { const f = pick(); return `shelweduit-${f.label.replace(/[^\w]+/g, '-').replace(/^-|-$/g, '').toLowerCase()}.${ext}`; };
+    $('#exCsv').onclick = () => { download(new Blob([toCSV(exportRows(pick()))], { type: 'text/csv' }), name('csv')); toast('CSV file saved.', true); };
+    $('#exXlsx').onclick = async () => { download(await toXLSX(exportRows(pick()), 'Transactions'), name('xlsx')); toast('Excel file saved.', true); };
+  }
+
+  /* ----- Tax relief helper -----
+     The list of reliefs lives in relief.json, so it can be updated each year when LHDN publishes changes.
+     It only adds up what you've tagged or what looks likely, so you know which receipts to keep. Not tax advice. */
+  let RELIEF = null;
+  async function loadRelief() { if (!RELIEF) { try { RELIEF = await (await fetch('relief.json')).json(); } catch { RELIEF = { years: [] }; } } return RELIEF; }
+  function reliefList(year) { const ys = (RELIEF && RELIEF.years) || []; return ys.find((y) => y.year === year) || ys[0] || { year, items: [] }; }
+  // Which relief a transaction counts towards: your own choice first, then a likely match from its category or name.
+  function reliefOf(t, year) {
+    const L = reliefList(year || +t.date.slice(0, 4));
+    if (t.relief === 'none') return {};
+    if (t.relief) return { item: L.items.find((i) => i.id === t.relief), sure: true };
+    if (t.dir !== 'out' || t.internal) return {};
+    const text = `${t.desc} ${t.detail || ''}`;
+    const item = L.items.find((i) => (i.keywords && new RegExp(i.keywords, 'i').test(text)) || (i.categories || []).includes(t.category));
+    return item ? { item, sure: false } : {};
+  }
+  async function openTax(year) {
+    await loadRelief();
+    const years = [...new Set(S.txns.map((t) => +t.date.slice(0, 4)))].sort((a, b) => b - a);
+    year = year || years[0] || +todayISO().slice(0, 4);
+    const L = reliefList(year);
+    const ts = S.txns.filter((t) => t.date.startsWith(String(year)) && !t.mirror);
+    const by = new Map(L.items.map((i) => [i.id, { item: i, sure: 0, maybe: 0, list: [] }]));
+    for (const t of ts) { const r = reliefOf(t, year); if (!r.item) continue; const b = by.get(r.item.id); if (!b) continue; b[r.sure ? 'sure' : 'maybe'] += t.amount; b.list.push({ t, sure: r.sure }); }
+    const used = [...by.values()].filter((b) => b.list.length);
+    const capTotal = used.reduce((s, b) => s + Math.min(b.sure, b.item.limit), 0);
+    openSheet(`<h3>Tax relief helper</h3>
+      <div class="row" style="gap:8px;margin:-4px 0 8px"><select id="txYear" style="width:auto">${years.map((y) => `<option ${y === year ? 'selected' : ''}>${y}</option>`).join('')}</select><span class="tiny">${L.year === year ? `LHDN list for YA ${L.year}` : `Using the YA ${L.year} list (the ${year} list isn't in the app yet)`}</span></div>
+      <p class="tiny" style="margin:0 0 10px">Tick the ones that really count and keep their receipts. This is a helper, not tax advice: check the rules on the LHDN website before you file.</p>
+      ${used.length ? used.map((b) => `<div class="xtax"><div class="row between"><b>${esc(b.item.name)}</b><span class="tiny">limit ${fmt0(b.item.limit)}</span></div>
+        <div class="tiny muted">${esc(b.item.covers)}</div>
+        ${bar((b.sure / b.item.limit) * 100, 'goal')}
+        <div class="row between tiny"><span>Counted: <b class="num">${fmt(Math.min(b.sure, b.item.limit))}</b>${b.sure > b.item.limit ? ` (of ${fmt0(b.sure)})` : ''}</span><span>${b.maybe ? `Maybe: ${fmt0(b.maybe)}` : ''}</span></div>
+        <details><summary class="tiny">${b.list.length} transaction${b.list.length === 1 ? '' : 's'}</summary>${b.list.map(({ t, sure }) => `<div class="xtax-t"><span class="grow">${niceDate(t.date, false)} · ${esc(t.desc)}</span><span class="num">${fmt(t.amount)}</span>
+          <button class="${sure ? 'on' : ''}" data-rel="${t.id}" data-to="${sure ? 'none' : b.item.id}" title="${sure ? 'Counted' : 'Count it'}">${sure ? '✓' : '＋'}</button></div>`).join('')}</details></div>`).join('')
+        : '<div class="small muted">Nothing found for this year yet. You can tag a transaction from its edit screen under "Tax relief".</div>'}
+      ${used.length ? `<div class="row between" style="margin-top:10px"><span class="small">Total counted, within limits</span><b class="num">${fmt(capTotal)}</b></div>` : ''}
+      <button class="btn block" id="txCsv" style="margin-top:12px">Download this summary (Excel)</button>`);
+    $('#txYear').onchange = () => openTax(+$('#txYear').value);
+    $$('[data-rel]').forEach((b) => b.onclick = async () => { const t = S.txns.find((x) => x.id === b.dataset.rel); t.relief = b.dataset.to; await saveState(); openTax(year); });
+    $('#txCsv').onclick = async () => {
+      const rows = used.flatMap((b) => b.list.map(({ t, sure }) => ({ Relief: b.item.name, 'Relief limit': b.item.limit, Date: t.date, Description: t.desc, Bank: acctLabel(acctOf(t.accountId)), Amount: t.amount, Counted: sure ? 'Yes' : 'Maybe' })));
+      download(await toXLSX(rows, `Tax relief ${year}`), `shelweduit-tax-relief-${year}.xlsx`); toast('Summary saved.', true);
+    };
+  }
+  function reliefSelect(t) {
+    if (!RELIEF) return '';
+    const L = reliefList(+t.date.slice(0, 4)); const r = reliefOf(t);
+    return `<label class="field"><span>Tax relief</span><select id="eRel"><option value="">${r.item && !r.sure ? `Maybe: ${esc(r.item.name)} (not confirmed)` : 'Not set'}</option><option value="none" ${t.relief === 'none' ? 'selected' : ''}>Not for tax relief</option>${L.items.map((i) => `<option value="${i.id}" ${t.relief === i.id ? 'selected' : ''}>${esc(i.name)}</option>`).join('')}</select></label>`;
+  }
+  function reportsCard() {
+    if (!featureOn('export')) return '';
+    return `<div class="card xcard"><h2>Reports</h2><div class="row" style="gap:8px"><button class="btn grow" id="xExport">⬇ Export</button><button class="btn grow" id="xTax">🧾 Tax relief helper</button></div></div>`;
+  }
+
+  /* ----- Wire the extras into Home ----- */
+  // Bills and budgets sit near the top (they need attention); missions, goals and reports go further down.
+  const extrasTop = (p) => billsCard() + budgetsCard(p);
+  const extrasBottom = (p) => missionsCard(p) + goalsCard() + reportsCard();
+  function bindExtras() {
+    $('#xBudSet') && ($('#xBudSet').onclick = openBudgets);
+    $('#xBills') && ($('#xBills').onclick = openBills);
+    $('#xBadges') && ($('#xBadges').onclick = openBadges);
+    $('#xRecapAgain') && ($('#xRecapAgain').onclick = () => showRecap(recapFor(prevPeriod(curPeriod()))));
+    $('#xGoalNew') && ($('#xGoalNew').onclick = () => openGoal(null));
+    $$('[data-goal]').forEach((e) => e.onclick = () => openGoal(e.dataset.goal));
+    $('#xExport') && ($('#xExport').onclick = openExport);
+    $('#xTax') && ($('#xTax').onclick = () => openTax());
+    let changed = budgetNudges();
+    if (featureOn('recap')) { const fresh = checkBadges(); if (fresh.length) { changed = true; const b = BADGES.find((x) => x.id === fresh[0]); setTimeout(() => toast(`🏅 New badge: ${b.name}!`), 1600); } }
+    if (changed) saveState();
+  }
+
   /* ================= Home ================= */
   function renderHome() {
     const v = $('#view-home');
@@ -621,6 +1051,7 @@
         </div>
         <div class="row between small" style="margin-top:10px"><span class="muted">Net for this ${cycle ? 'cycle' : 'month'}</span><span class="num amt ${inn - spent >= 0 ? 'in' : 'out'}">${inn - spent >= 0 ? '+' : '−'}${fmt(Math.abs(inn - spent))}</span></div>
       </div>
+      ${extrasTop(p)}
       <div class="card"><h2>Balance <span class="muted small">· end of each day</span></h2>
         ${hasSeries ? balanceChart(series, wl, cl) : `<div class="small muted">Upload a website screenshot or statement, or set a starting balance, to see your balance over time.</div>`}
         ${!wl && !cl ? `<button class="btn block" id="setLimits" style="margin-top:10px">Set warning and critical limits</button>` : ''}
@@ -635,6 +1066,7 @@
         ${dailyChart(dayList, dIn, dOut)}
         <div class="tip" id="dayTip">${(() => { const i = dOut.indexOf(Math.max(...dOut)); return dOut[i] ? `Biggest spending day: ${niceDate(dayList[i])} · ${fmt(dOut[i])}` : 'Tap a day to see its totals.'; })()}</div>
       </div>` : `<div class="card empty"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/></svg><p>No transactions in this ${cycle ? 'cycle' : 'month'} yet.</p><button class="btn primary" id="goUpload">Upload screenshots</button></div>`}
+      ${extrasBottom(p)}
       <div class="card"><h2>Last 6 ${cycle ? 'pay cycles' : 'months'}</h2>
         <div class="legend-row"><span><i style="background:var(--in)"></i>Money in</span><span><i style="background:var(--spend)"></i>Spent</span></div>
         ${trendChart(periods, tIn, tOut, p)}
@@ -644,6 +1076,7 @@
     $('#mPrev').onclick = () => { ui.anchor = prevPeriod(p).start; renderHome(); };
     $('#mNext').onclick = () => { ui.anchor = nextPeriod(p).start; renderHome(); };
     $('#setLimits') && ($('#setLimits').onclick = openSettings);
+    bindExtras();
     $('#goUpload') && ($('#goUpload').onclick = () => go('upload'));
     $('#bkNow') && ($('#bkNow').onclick = backup);
     $$('.legend .li, .donut .seg', v).forEach((el) => el.addEventListener('click', () => {
@@ -1424,6 +1857,7 @@
         ${S.accounts.filter((a) => a.id !== t.accountId).map((a) => `<option value="${a.id}" ${t.internal && t.pair && (S.txns.find((x) => x.id === t.pair) || {}).accountId === a.id ? 'selected' : ''}>${esc(acctLabel(a))}</option>`).join('')}
         ${t.internal && !t.pair ? '<option value="?" selected>One of my accounts (not set)</option>' : ''}</select></label>
         ${t.internal ? `<div class="tiny" style="margin:-6px 0 12px">${t.mirror ? 'This entry was added to match the transfer. It will be swapped for the bank\'s own entry when you upload it.' : (S.txns.find((x) => x.id === t.pair) || {}).mirror ? 'A matching entry was added to the other bank, so its balance moves too.' : t.pair ? 'Matched with the entry from the other bank.' : 'Choose the other bank so its balance moves too.'} Not counted as spending or money in.</div>` : ''}` : ''}
+      ${featureOn('export') ? reliefSelect(t) : ''}
       <label class="row small" style="margin-bottom:12px"><input type="checkbox" id="eSal" ${isSalary(t) ? 'checked' : ''} style="width:20px;height:20px;accent-color:var(--navy)"> This is my salary (starts a new pay cycle)</label>
       ${t.balance != null ? `<div class="tiny" style="margin-bottom:12px">Bank balance after this: ${fmt(t.balance)}</div>` : ''}
       ${file ? `<button class="btn block" id="eFile" style="margin-bottom:10px">View the ${file.kind === 'pdf' ? 'statement' : 'screenshot'} (${esc(file.name)})</button>` : ''}
@@ -1453,6 +1887,7 @@
       const sal = $('#eSal').checked;
       const auto = t.dir === 'in' && /PAYROLL|SALARY|GAJI/i.test(`${t.desc} ${t.detail}`);
       t.salary = sal === auto ? undefined : sal;
+      if ($('#eRel')) { if ($('#eRel').value) t.relief = $('#eRel').value; else delete t.relief; }
       const keepPair = target && oldPair && (target === '?' || oldPair.accountId === target) && oldPair.accountId !== t.accountId;
       if (!keepPair && oldPair) {
         // the old match no longer fits: remove a matching entry the app added, or free the other bank's own entry
@@ -1561,7 +1996,7 @@
           <div class="row between" style="margin-top:4px"><span class="tiny">Starting balance is only used until a website screenshot or statement shows the real one.</span><button class="link" data-layouts="${a.id}" style="white-space:nowrap">Reading layouts ›</button></div></div>`).join('')}</div>
       <button class="btn block" id="sAddAcct" style="margin-top:8px">Add another account</button>
       <h4>Features</h4><div class="set">
-        <div class="set-row"><div class="grow tiny">Turn extras on or off to keep the app as simple as you like.</div></div>
+        <div class="set-row"><div class="grow tiny">Turn extras on or off to keep the app as simple as you like. They show on Home.</div></div>
         ${FEATURES.map((f) => `<label class="set-row feat"><div class="grow"><b>${esc(f.name)}</b>${f.soon ? ' <span class="soon">Coming soon</span>' : ''}<div class="tiny">${esc(f.desc)}</div></div><span class="switch"><input type="checkbox" data-feat="${f.id}" ${featureOn(f.id) ? 'checked' : ''}><i></i></span></label>`).join('')}
       </div>
       <h4>Appearance</h4><div class="set">
@@ -1608,7 +2043,7 @@
     $$('[data-layouts]').forEach((b) => b.onclick = () => openLayouts(b.dataset.layouts));
     $('#sAddAcct').onclick = async () => { if (await newAccount()) openSettings(); };
     $$('[data-feat]').forEach((c) => c.onchange = async () => {
-      S.settings.features = { ...(S.settings.features || {}), [c.dataset.feat]: c.checked }; await saveState();
+      S.settings.features = { ...(S.settings.features || {}), [c.dataset.feat]: c.checked }; await saveState(); render();
       const f = FEATURES.find((x) => x.id === c.dataset.feat);
       toast(`${f.name} ${c.checked ? 'on' : 'off'}${f.soon ? '. It will start like this when it arrives.' : '.'}`);
     });
@@ -1754,11 +2189,11 @@
   // Optional features you can switch on or off in Settings. Ones still being built are marked "Coming soon";
   // your choice is kept, so they start the way you set them when they arrive.
   const FEATURES = [
-    { id: 'budgets', name: 'Category budgets', desc: 'A monthly limit for each category, suggested from your usual spending.', on: true, soon: true },
-    { id: 'bills', name: 'Bill reminders', desc: 'Spots regular payments like loans and phone bills, and reminds you before they are due.', on: true, soon: true },
-    { id: 'recap', name: 'Monthly recap and missions', desc: 'A fun summary when your month or pay cycle ends, with missions, achievements and streaks.', on: false, soon: true },
-    { id: 'goals', name: 'Savings goals', desc: 'As many goals as you like, each linked to the account you save in.', on: true, soon: true },
-    { id: 'export', name: 'Export and tax helper', desc: 'Download your transactions as a spreadsheet, plus a yearly tax relief summary.', on: true, soon: true },
+    { id: 'budgets', name: 'Category budgets', desc: 'A monthly limit for each category, suggested from your usual spending.', on: true },
+    { id: 'bills', name: 'Bill reminders', desc: 'Spots regular payments like loans and phone bills, and reminds you before they are due.', on: true },
+    { id: 'recap', name: 'Monthly recap and missions', desc: 'A fun summary when your month or pay cycle ends, with missions, achievements and streaks.', on: false },
+    { id: 'goals', name: 'Savings goals', desc: 'As many goals as you like, each linked to the account you save in.', on: true },
+    { id: 'export', name: 'Export and tax helper', desc: 'Download your transactions as a spreadsheet, plus a yearly tax relief summary.', on: true },
   ];
   const featureOn = (id) => { const f = FEATURES.find((x) => x.id === id); const v = (S.settings.features || {})[id]; return v === undefined ? !!(f && f.on) : !!v; };
   function showSettingsPage(html) {
@@ -1871,7 +2306,8 @@
       const el = $('#updCard');
       if (!el || !waiting || dismissed || KEY || lockMode !== 'unlock') { el && el.classList.add('hidden'); return; }
       const lines = notes.flatMap((r) => r.notes);
-      el.innerHTML = `<div class="upd-h"><b>Version ${esc(newVer)} is ready</b><span>You have ${esc(self.SWD_VERSION)}</span></div>
+      const big = cmp(newVer.split('.')[0], String(self.SWD_VERSION).split('.')[0]) > 0;
+      el.innerHTML = `<div class="upd-top"><div class="upd-coin">${coinSVG('cheer', 52)}</div><div class="upd-h"><b>${big ? '🎉 ' : ''}Version ${esc(newVer)} is ready</b><span>You have ${esc(self.SWD_VERSION)}</span></div></div>
         ${lines.length ? `<ul>${lines.slice(0, 4).map((n) => `<li>${esc(n)}</li>`).join('')}${lines.length > 4 ? `<li class="more">and ${lines.length - 4} more</li>` : ''}</ul>` : '<p>Fixes and improvements.</p>'}
         <div class="upd-b"><button class="later" id="updLater">Later</button><button class="now" id="updNow">Update now</button></div>
         <div class="upd-n">Your data stays as it is either way.</div>`;
@@ -1907,6 +2343,6 @@
     if (META) showLock('unlock', 'ShelWeDuit', 'Enter your PIN to open ShelWeDuit');
     else showLock('create', 'Welcome to ShelWeDuit', 'Choose a PIN of at least 6 digits. You will need it every time you open the app.');
   }
-  if (location.hostname === 'localhost') window.__tracker = { get S() { return S; }, readFiles, computeBalance };
+  if (location.hostname === 'localhost') window.__tracker = { get S() { return S; }, readFiles, computeBalance, saveState, render };
   start();
 })();

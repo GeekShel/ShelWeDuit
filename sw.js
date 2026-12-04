@@ -1,8 +1,8 @@
 /* Keeps the tracker working offline. Your data is never sent anywhere: this only stores the app's own files. */
-const VERSION = '2.0'; // keep in step with version.js
+const VERSION = '2.1'; // keep in step with version.js
 const APP = 'app-' + VERSION;
 const CDN = 'cdn-v1';
-const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'parser.js', 'version.js', 'changes.json', 'manifest.webmanifest',
+const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'parser.js', 'version.js', 'changes.json', 'relief.json', 'manifest.webmanifest',
   'jszip.min.js', 'pdf.min.js', 'pdf.worker.min.js', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {

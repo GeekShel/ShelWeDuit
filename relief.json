@@ -1,0 +1,23 @@
+{
+  "note": "Personal tax reliefs used by the Tax relief helper. Add a new year at the top when LHDN publishes its list. keywords are matched against the description (case doesn't matter); categories are the app's category ids. Amounts in MYR.",
+  "years": [
+    { "year": 2025, "source": "LHDN reliefs for YA 2025 (filed in 2026)", "items": [
+      { "id": "lifestyle", "name": "Lifestyle", "limit": 2500, "covers": "Books, smartphones, tablets, computers, internet bills in your name, skills courses",
+        "keywords": "BOOK|POPULAR|MPH|KINOKUNIYA|UNIFI|TIME INTERNET|FIBRE|BROADBAND|LAPTOP|COURSE", "categories": [] },
+      { "id": "sports", "name": "Sports", "limit": 1000, "covers": "Sports equipment, gym membership, sports facility and competition fees, training fees",
+        "keywords": "GYM|FITNESS|SPORT|DECATHLON|BADMINTON|FUTSAL|SWIM|GOLF", "categories": [] },
+      { "id": "medical", "name": "Medical (self, spouse, child)", "limit": 10000, "covers": "Serious illness, fertility, vaccination, dental, medical check-ups (check-ups, dental and vaccination up to MYR 1,000 each)",
+        "keywords": "CLINIC|KLINIK|HOSPITAL|DENTAL|DENTIST|PHARMACY|FARMASI|MEDICAL|LAB TEST", "categories": ["medical"] },
+      { "id": "parents", "name": "Medical for parents", "limit": 8000, "covers": "Medical treatment, special needs and carer costs for your parents",
+        "keywords": "", "categories": [] },
+      { "id": "education", "name": "Education fees (self)", "limit": 7000, "covers": "Your own course fees at recognised institutions (upskilling courses up to MYR 2,000)",
+        "keywords": "UNIVERSITY|UNIVERSITI|COLLEGE|KOLEJ|UITM|OUM", "categories": [] },
+      { "id": "childcare", "name": "Childcare or kindergarten", "limit": 3000, "covers": "Registered childcare centre or kindergarten fees for a child aged 6 or under",
+        "keywords": "TADIKA|TASKA|KINDERGARTEN|CHILDCARE|NURSERY|PRESCHOOL", "categories": [] },
+      { "id": "sspn", "name": "SSPN savings", "limit": 8000, "covers": "Net savings deposited in SSPN for your children",
+        "keywords": "SSPN", "categories": [] },
+      { "id": "ev", "name": "EV charging or composting machine", "limit": 2500, "covers": "Buying and installing home EV charging equipment, or a household food waste composting machine",
+        "keywords": "EV CHARG|WALLBOX|COMPOST", "categories": [] }
+    ] }
+  ]
+}
