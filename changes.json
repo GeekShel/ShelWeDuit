@@ -2,6 +2,18 @@
   "note": "What's new in each version. Shown on the PIN screen when an update is ready. Newest first; keep each line short.",
   "releases": [
     {
+      "version": "2.2",
+      "date": "5 Dec 2026",
+      "notes": [
+        "Upcoming bills switch every 5 seconds; tap one to rename it or fix its due date",
+        "Tick \"Bill\" on any payment in Transactions",
+        "Budgets in A to Z order with a coloured progress line and percentage",
+        "Pause a budget with its tick box",
+        "New features now sit at the bottom of Home",
+        "Choose fonts for text and amounts in Settings"
+      ]
+    },
+    {
       "version": "2.1",
       "date": "4 Dec 2026",
       "notes": [
